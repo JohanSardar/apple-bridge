@@ -446,8 +446,9 @@ async fn guard(State(frontdoor): State<Arc<Frontdoor>>, request: Request, next: 
         .get::<axum::extract::MatchedPath>()
         .map_or_else(|| "unmatched".into(), |path| path.as_str().to_owned());
     let upload = route == "/v1/blobs" && method == "POST";
+    let classified = matches!(route.as_str(), "/mcp" | "/v1/op/{name}");
     let general = frontdoor.config.requests_per_second;
-    if upload && let Err(response) = admit(&frontdoor.rates, principal.id.clone(), general) {
+    if !classified && let Err(response) = admit(&frontdoor.rates, principal.id.clone(), general) {
         return *response;
     }
     let limit = if upload { 100 << 20 } else { 1 << 20 };
@@ -461,7 +462,7 @@ async fn guard(State(frontdoor): State<Arc<Frontdoor>>, request: Request, next: 
             Ok(result) => result,
             Err(response) => return *response,
         };
-    if !upload {
+    if classified {
         let admitted = if transfer_continuation(&route, parts.uri.path(), &bytes) {
             admit(
                 &frontdoor.rates,

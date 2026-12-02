@@ -2244,7 +2244,7 @@
         "resource_index": "Which resource from photos.get. Omit for the original.",
         "resource_key": "The resource_key from photos.get, to fail if the photo changed since.",
         "rendition": "display: the photo as Photos shows it, as a full-resolution JPEG. Omit for the original file.",
-        "network_access": "Allow downloading from iCloud. Default false.",
+        "network_access": "Download the original from iCloud when the Mac has no local copy. Default true; false uses local data only.",
         "max_bytes": "Refuse resources larger than this many bytes. Default 8 GiB.",
         "transfer_id": "Read from this transfer instead of starting one.",
         "offset": "Byte offset to read from.",
