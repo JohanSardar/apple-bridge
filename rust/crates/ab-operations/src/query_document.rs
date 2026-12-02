@@ -230,5 +230,6 @@ fn document_size(empty: bool) -> Error {
         .into(),
         current: None,
         retryable: false,
+        retry_after_ms: None,
     }
 }
