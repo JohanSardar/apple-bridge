@@ -114,7 +114,7 @@ public enum PhotosChecks {
         for index in 0..<128 {
             download.append(Data(repeating: UInt8(index), count: 1 << 20))
         }
-        download.finish(failed: false)
+        download.finish(error: nil)
         let response = try download.read(id: "synthetic", offset: (128 << 20) - 5, length: 512 << 10)
         try require(response["size"].unsigned == 128 << 20)
         try require(response["digest"].string == "ec5223559dc61ecef215c97e5b6c1a0fad4cab8530aed3de1608c6cd47892ef9")
@@ -136,7 +136,7 @@ public enum PhotosChecks {
         defer { try? FileManager.default.removeItem(at: directory) }
         let download = try PhotoDownload(url: directory.appendingPathComponent("resource"), maximum: 512 << 10)
         download.append(Data(repeating: 255, count: 512 << 10))
-        download.finish(failed: false)
+        download.finish(error: nil)
         var offset = 0
         while offset < 512 << 10 {
             let response = try download.read(id: UUID().uuidString, offset: offset, length: 512 << 10)
@@ -155,17 +155,17 @@ public enum PhotosChecks {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
         let empty = try PhotoDownload(url: directory.appendingPathComponent("empty"), maximum: 4)
-        empty.finish(failed: false)
+        empty.finish(error: nil)
         try rejects(try empty.read(id: "synthetic", offset: 0, length: 1))
         for fail in [false, true] {
             let file = directory.appendingPathComponent(UUID().uuidString)
             let download = try PhotoDownload(url: file, maximum: 4)
             download.append(Data([1, 2, 3, 4]))
             if fail {
-                download.finish(failed: true)
+                download.finish(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet))
             } else {
                 download.append(Data([5]))
-                download.finish(failed: false)
+                download.finish(error: nil)
             }
             try require(!FileManager.default.fileExists(atPath: file.path))
             try rejects(try download.read(id: "synthetic", offset: 0, length: 1))

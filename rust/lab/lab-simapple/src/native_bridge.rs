@@ -311,6 +311,9 @@ fn to_native(shared: &Shared, frame: &Value, size: usize) -> Result<Option<Value
         "QueryResult" => {
             json!({"t":"QueryResult","id":frame["id"],"result_json":frame["result_json"],"blobs":frame["blobs"].as_array().cloned().unwrap_or_default()})
         }
+        "QueryError" if !text(frame, "reason").is_empty() => {
+            json!({"t":"QueryError","id":frame["id"],"code":frame["code"],"reason":text(frame,"reason")})
+        }
         "QueryError" => json!({"t":"QueryError","id":frame["id"],"code":frame["code"]}),
         "PrimitiveResult" => {
             json!({"t":"PrimitiveResult","id":frame["id"],"result":frame["result"]})

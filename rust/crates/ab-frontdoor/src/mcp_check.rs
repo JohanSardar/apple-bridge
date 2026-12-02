@@ -419,6 +419,26 @@ pub(crate) fn from_error(
     if let Some(operation) = operation {
         problem = problem.operation(&operation.name);
     }
+    let stated = error.states_cause()
+        && operation.is_none_or(|o| !o.changes || o.read_only())
+        && (error.code != Code::Conflict || error.current.is_none())
+        && !matches!(
+            error.code,
+            Code::Invalid
+                | Code::NotFound
+                | Code::Unauthorized
+                | Code::IdReused
+                | Code::Indeterminate
+        );
+    if stated
+        && (error.code != Code::Forbidden
+            || operation.is_none_or(|o| {
+                o.scope.is_empty() || crate::mcp_registry::can(principal, &o.scope)
+            }))
+    {
+        problem.message = public_operations(&problem.message);
+        return problem;
+    }
     problem = match error.code {
         Code::Unauthorized | Code::Forbidden => access_problem(problem, operation, principal),
         Code::Invalid => invalid_problem(problem, operation),
@@ -463,6 +483,32 @@ pub(crate) fn from_error(
         _ => problem,
     };
     problem
+}
+
+fn public_operations(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        let name = word.trim_end_matches('.');
+        let tail = &word[name.len()..];
+        if name.split('.').count() == 2 && name.split('.').all(|part| !part.is_empty()) {
+            out.push_str(&crate::mcp_registry::public_name(name));
+        } else {
+            out.push_str(name);
+        }
+        out.push_str(tail);
+        word.clear();
+    };
+    for c in text.chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.' {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
 }
 
 fn access_problem(

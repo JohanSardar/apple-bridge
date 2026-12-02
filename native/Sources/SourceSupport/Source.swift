@@ -51,7 +51,7 @@ public enum JSON: Codable, Sendable, Equatable {
 }
 
 public enum SourceFailure: Error {
-    case permissionMissing, unavailable, invalid, conflict, unsupported, expired, corrupt, capabilityUnproven
+    case permissionMissing, unavailable, invalid, conflict, unsupported, expired, corrupt, capabilityUnproven, capacity
 }
 
 public func timestamp(_ date: Date = Date()) -> String {

@@ -700,6 +700,7 @@ impl Hub {
                 &ab_wire::native::QueryError {
                     id: frame.id.clone(),
                     code: "conflict".into(),
+                    reason: "query_id_in_use".into(),
                 }
                 .into_ipc(),
             );

@@ -21,7 +21,7 @@ public enum MapsQueries {
     @MainActor
     public static func snapshot(_ args: JSON) async throws -> QueryOutput {
         try Task.checkCancellation()
-        guard active < 8 else { throw SourceFailure.unavailable }
+        guard active < 8 else { throw SourceFault(.capacity, "busy") }
         active += 1
         defer { active -= 1 }
         try fields(args, ["center", "span", "width", "height", "markers"])
@@ -33,7 +33,7 @@ public enum MapsQueries {
         guard args["markers"] == .null || (args["markers"] == .array(args["markers"].array) && args["markers"].array.count <= 50) else { throw SourceFailure.invalid }
         let markers = try args["markers"].array.map { try point($0) }
         snapshots = snapshots.filter { $0.value.0 > Date() }
-        guard snapshots.count < 16 else { throw SourceFailure.unavailable }
+        guard snapshots.count < 16 else { throw SourceFault(.capacity, "busy") }
         let options = MKMapSnapshotter.Options()
         options.region = MKCoordinateRegion(center: center, span: MKCoordinateSpan(latitudeDelta: span, longitudeDelta: span))
         options.size = CGSize(width: width, height: height)
@@ -59,7 +59,7 @@ public enum MapsQueries {
         NSGraphicsContext.restoreGraphicsState()
         guard let data = bitmap.representation(using: .png, properties: [:]) else { throw SourceFailure.unavailable }
         snapshots = snapshots.filter { $0.value.0 > Date() }
-        guard snapshots.count < 16 else { throw SourceFailure.unavailable }
+        guard snapshots.count < 16 else { throw SourceFault(.capacity, "busy") }
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         let handle = "maps-snapshot:" + UUID().uuidString
         snapshots[handle] = (Date().addingTimeInterval(120), data, digest)
@@ -70,7 +70,7 @@ public enum MapsQueries {
     @MainActor
     public static func run(_ operation: String, args: JSON) async throws -> JSON {
         try Task.checkCancellation()
-        guard active < 8 else { throw SourceFailure.unavailable }
+        guard active < 8 else { throw SourceFault(.capacity, "busy") }
         active += 1
         defer { active -= 1 }
         if operation == "location.current" {

@@ -26,8 +26,9 @@ public enum AudioQueries {
         let path = directory.appendingPathComponent("input.wav")
         try data.write(to: path)
         let file: AVAudioFile
-        do { file = try AVAudioFile(forReading: path) } catch { throw SourceFailure.invalid }
-        guard file.processingFormat.sampleRate > 0, Double(file.length) / file.processingFormat.sampleRate <= 120 else { throw SourceFailure.invalid }
+        do { file = try AVAudioFile(forReading: path) } catch { throw SourceFault(.invalid, "audio_unreadable") }
+        guard file.processingFormat.sampleRate > 0 else { throw SourceFault(.invalid, "audio_unreadable") }
+        guard Double(file.length) / file.processingFormat.sampleRate <= 120 else { throw SourceFault(.invalid, "audio_too_long") }
         let analyzer = SpeechAnalyzer(modules: [transcriber])
         return try await withTaskCancellationHandler {
             async let segments = collect(transcriber)

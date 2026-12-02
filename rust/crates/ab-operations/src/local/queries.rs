@@ -138,7 +138,7 @@ impl LocalGateway {
                 .mail_args(principal, &args)?;
             audit.argument_bytes = query.args.get().len();
         }
-        let current_location = query.op == "location.current";
+        let operation = query.op.clone();
         let frame = tokio::time::timeout_at(
             deadline,
             self.peer.exchange(IpcFrame {
@@ -153,22 +153,11 @@ impl LocalGateway {
         .await
         .map_err(|_| Code::Deadline)??;
         if frame.t == "QueryError" {
-            let message = match (current_location, frame.code.as_str()) {
-                (true, "forbidden") => {
-                    "Location Services permission is not allowed. Run bridge permissions guide, or enable Apple Bridge in System Settings > Privacy & Security > Location Services. Other sources still work."
-                }
-                (true, "unavailable") => {
-                    "No current location fix is available on this Mac. Check that Location Services is enabled and try again."
-                }
-                (_, "forbidden") if photos => {
-                    "Photos permission is not allowed. Run bridge permissions guide and choose the optional Photos step. Other sources still work."
-                }
-                _ => "query failed",
-            };
-            return Err(serde_json::from_value(
-                json!({"code": frame.code, "message": message, "retryable": false}),
-            )
-            .map_err(|_| Code::Corrupt)?);
+            return Err(super::query_causes::native_failure(
+                &operation,
+                &frame.code,
+                &frame.reason,
+            )?);
         }
         if frame.t != "QueryResult"
             || frame.result_json.is_none()

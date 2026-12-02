@@ -186,6 +186,8 @@ pub struct QueryResult {
 pub struct QueryError {
     pub id: String,
     pub code: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -640,6 +642,7 @@ impl QueryError {
             t: "QueryError".into(),
             id: self.id,
             code: self.code,
+            reason: self.reason,
             ..IpcFrame::default()
         }
     }

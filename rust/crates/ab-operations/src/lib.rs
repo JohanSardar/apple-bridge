@@ -123,6 +123,10 @@ impl Error {
             current: None,
         }
     }
+    #[must_use]
+    pub fn states_cause(&self) -> bool {
+        self.message != Self::from(self.code.clone()).message
+    }
 }
 
 impl From<Code> for Error {

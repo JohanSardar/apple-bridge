@@ -5,8 +5,10 @@ import SourceSupport
 public enum PDFQueries {
     public static func run(_ operation: String, args: JSON) async throws -> JSON {
         let data = try queryDocument(args)
-        guard Set(args.object.keys).isSubset(of: ["data_base64", "file", "text"]),
-              let document = PDFDocument(data: data), document.pageCount <= 1000, !document.isLocked else { throw SourceFailure.invalid }
+        guard Set(args.object.keys).isSubset(of: ["data_base64", "file", "text"]) else { throw SourceFailure.invalid }
+        guard let document = PDFDocument(data: data) else { throw SourceFault(.invalid, "pdf_unreadable") }
+        guard !document.isLocked else { throw SourceFault(.invalid, "pdf_locked") }
+        guard document.pageCount <= 1000 else { throw SourceFault(.invalid, "pdf_too_long") }
         var pages: [JSON] = []
         var budget = 200000
         if operation == "pdf.search" && (args["text"].string.isEmpty || args["text"].string.count > 1000) { throw SourceFailure.invalid }
@@ -15,7 +17,7 @@ public enum PDFQueries {
             guard let page = document.page(at: index) else { throw SourceFailure.corrupt }
             let text = page.string ?? ""
             budget -= text.utf8.count
-            guard budget >= 0 else { throw SourceFailure.invalid }
+            guard budget >= 0 else { throw SourceFault(.invalid, "pdf_text_too_long") }
             if operation == "pdf.text" {
                 pages.append(.object(["page": .integer(UInt64(index + 1)), "text": .string(text)]))
             } else {

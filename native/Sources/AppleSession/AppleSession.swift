@@ -119,8 +119,7 @@ public actor AppleSession {
 
                 transmit(.object(["t": .string("QueryResult"), "id": id, "result_json": result, "blobs": .array(blobs)]))
             } catch {
-                let code = error is CancellationError ? "deadline" : (error as? SourceFailure == .permissionMissing ? "forbidden" : errorCode(error))
-                transmit(.object(["t": .string("QueryError"), "id": id, "code": .string(code)]))
+                transmit(queryFailure(id, error))
             }
             return
         }
@@ -200,7 +199,7 @@ public actor AppleSession {
         } catch {
             guard link === connection, !Task.isCancelled else { return }
             let code: String
-            if case SourceFailure.permissionMissing = error { code = "permission_missing" } else { code = errorCode(error) }
+            if SourceFault.from(error).failure == .permissionMissing { code = "permission_missing" } else { code = errorCode(error) }
             try? connection.send(NativeSessionFrame.primitiveError(id: id, code: code))
         }
     }
@@ -298,13 +297,23 @@ public actor AppleSession {
     }
 
     private func errorCode(_ error: any Error) -> String {
-        switch error {
-        case SourceFailure.conflict: return "conflict"
-        case SourceFailure.expired: return "expired"
-        case SourceFailure.unsupported: return "unsupported"
-        case SourceFailure.capabilityUnproven: return "capability_unproven"
-        case SourceFailure.invalid: return "invalid"
+        switch SourceFault.from(error).failure {
+        case .conflict: return "conflict"
+        case .expired: return "expired"
+        case .unsupported: return "unsupported"
+        case .capabilityUnproven: return "capability_unproven"
+        case .invalid: return "invalid"
+        case .capacity: return "capacity"
         default: return "unavailable"
         }
+    }
+
+    private func queryFailure(_ id: JSON, _ error: any Error) -> JSON {
+        if error is CancellationError { return .object(["t": .string("QueryError"), "id": id, "code": .string("deadline")]) }
+        let fault = SourceFault.from(error)
+        let code = fault.failure == .permissionMissing ? "forbidden" : errorCode(fault)
+        var frame: [String: JSON] = ["t": .string("QueryError"), "id": id, "code": .string(code)]
+        if !fault.reason.isEmpty { frame["reason"] = .string(String(fault.reason.prefix(160))) }
+        return .object(frame)
     }
 }
