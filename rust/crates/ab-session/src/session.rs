@@ -203,6 +203,7 @@ impl Hub {
                 &native::QueryError {
                     id: id.into(),
                     code: "too_large".into(),
+                    reason: String::new(),
                 }
                 .into_ipc(),
             ),
