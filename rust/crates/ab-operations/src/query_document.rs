@@ -159,7 +159,7 @@ impl LocalQueryStore {
                 return Err(Code::Invalid.into());
             };
             if data.is_empty() || data.len() > 8 << 20 {
-                return Err(Code::Invalid.into());
+                return Err(document_size(data.is_empty()));
             }
             let object = args.as_object_mut().ok_or(Code::Invalid)?;
             object.remove("blob");
@@ -173,13 +173,13 @@ impl LocalQueryStore {
             .filter(|s| s.len() > inline_limit)
         {
             if encoded.len() > (8_usize << 20).div_ceil(3) * 4 {
-                return Err(Code::Invalid.into());
+                return Err(document_size(false));
             }
             let data = STANDARD
                 .decode(encoded.replace(['\r', '\n'], ""))
                 .map_err(|_| Code::Invalid)?;
             if data.is_empty() || data.len() > 8 << 20 {
-                return Err(Code::Invalid.into());
+                return Err(document_size(data.is_empty()));
             }
             let directory = std::env::temp_dir().join(format!("ab-document-{}", ulid::Ulid::new()));
             return tokio::task::spawn_blocking(move || {
@@ -216,5 +216,20 @@ impl LocalQueryStore {
             args: raw(&args)?,
             directory: None,
         })
+    }
+}
+
+fn document_size(empty: bool) -> Error {
+    Error {
+        code: Code::Invalid,
+        message: if empty {
+            "The document is empty. Pass a non-empty file or data_base64."
+        } else {
+            "The document is larger than 8 MiB, the most the Mac reads at once. Pass a smaller file, or split it."
+        }
+        .into(),
+        current: None,
+        retryable: false,
+        retry_after_ms: None,
     }
 }

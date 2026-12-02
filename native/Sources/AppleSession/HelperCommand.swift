@@ -14,6 +14,7 @@ public enum HelperCommand {
             exit(0)
         }
         defer { watchdog.cancel() }
+        if adapters == nil { NSApplication.shared.activate() }
         let outcome = try await NewPermissions.request(name, adapters: adapters)
         switch outcome {
         case .finished:

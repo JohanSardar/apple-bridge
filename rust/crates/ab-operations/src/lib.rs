@@ -41,6 +41,7 @@ pub enum Code {
     Conflict,
     Reset,
     Capacity,
+    RateLimited,
     Corrupt,
     Deadline,
     Expired,
@@ -62,6 +63,7 @@ impl Serialize for Code {
             Self::Conflict => "conflict",
             Self::Reset => "reset",
             Self::Capacity => "capacity",
+            Self::RateLimited => "rate_limited",
             Self::Corrupt => "corrupt",
             Self::Deadline => "deadline",
             Self::Expired => "expired",
@@ -86,6 +88,7 @@ impl<'de> Deserialize<'de> for Code {
             "conflict" => Self::Conflict,
             "reset" => Self::Reset,
             "capacity" => Self::Capacity,
+            "rate_limited" => Self::RateLimited,
             "corrupt" => Self::Corrupt,
             "deadline" => Self::Deadline,
             "expired" => Self::Expired,
@@ -109,6 +112,8 @@ pub struct Error {
     pub current: Option<Box<RawValue>>,
     #[serde(default)]
     pub retryable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
 }
 #[derive(Debug, Serialize)]
 pub struct Problem<'a> {
@@ -121,7 +126,12 @@ impl Error {
             message: format!("missing required scope {scope}"),
             retryable: false,
             current: None,
+            retry_after_ms: None,
         }
+    }
+    #[must_use]
+    pub fn states_cause(&self) -> bool {
+        self.message != Self::from(self.code.clone()).message
     }
 }
 
@@ -140,18 +150,20 @@ impl From<Code> for Error {
             Code::Conflict => "state conflict",
             Code::Reset => "history must be reset",
             Code::Capacity => "capacity exceeded",
+            Code::RateLimited => "too many requests",
             Code::Corrupt => "invalid integrity evidence",
             Code::Deadline => "query deadline exceeded",
             Code::Expired => "credential expired",
             Code::Indeterminate => "effect cannot be established",
             Code::Other(_) => "operation failed",
         };
-        let retryable = matches!(code, Code::Capacity | Code::Unavailable);
+        let retryable = matches!(code, Code::Capacity | Code::Unavailable | Code::RateLimited);
         Self {
             code,
             message: message.into(),
             retryable,
             current: None,
+            retry_after_ms: None,
         }
     }
 }
@@ -411,6 +423,25 @@ pub struct Command {
     pub admission_era: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub wait_ms: u64,
+}
+pub(crate) fn default_query_deadline_ms(operation: &str) -> u64 {
+    match operation {
+        "audio.transcribe" | "files.read" => 60_000,
+        "photos.places" | "photos.contact_sheet" => 45_000,
+        "vision.ocr" | "pdf.text" | "pdf.search" | "speech.synthesize" | "files.search"
+        | "photos.fetch" => 30_000,
+        "photos.preview" => 20_000,
+        "helper.version" => 5_000,
+        "mail.body" => 15_000,
+        operation
+            if ["photos.", "maps.", "location."]
+                .iter()
+                .any(|prefix| operation.starts_with(prefix)) =>
+        {
+            15_000
+        }
+        _ => 10_000,
+    }
 }
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_zero(value: &u64) -> bool {
@@ -751,6 +782,7 @@ impl Service {
                         message: "forwarded command pages have a 1000-record window".into(),
                         current: None,
                         retryable: false,
+                        retry_after_ms: None,
                     })?;
                 let query = CommandQuery {
                     limit: u64::try_from(count).map_err(|_| Code::Invalid)?,
@@ -875,7 +907,7 @@ impl Service {
             return Err(Code::Invalid.into());
         }
         if query.deadline_ms == 0 {
-            query.deadline_ms = 1000;
+            query.deadline_ms = default_query_deadline_ms(&query.op);
         }
         if !target.transport.connected() {
             return Err(Code::Unavailable.into());

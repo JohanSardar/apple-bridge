@@ -48,6 +48,8 @@ async fn decide(
 #[derive(Deserialize)]
 struct Ask {
     name: String,
+    #[serde(default)]
+    identity: Option<String>,
 }
 #[derive(Deserialize)]
 struct Answer {
@@ -75,7 +77,15 @@ async fn ask(
     Json(input): Json<Ask>,
 ) -> Result<Json<Value>, StatusCode> {
     connectors
-        .ask_for_agent(&input.name, "this_mac", None)
+        .ask_for_agent(
+            &input.name,
+            "this_mac",
+            None,
+            input
+                .identity
+                .as_deref()
+                .filter(|identity| !identity.is_empty()),
+        )
         .and_then(|ticket| serde_json::to_value(ticket).map_err(|_| ab_trust::Error::Unavailable))
         .map(Json)
         .map_err(|_| StatusCode::BAD_REQUEST)
@@ -93,7 +103,7 @@ async fn ask_tailnet(
         .ok_or(StatusCode::CONFLICT)?;
     let resource = format!("{}/mcp", route.url.trim_end_matches('/'));
     connectors
-        .ask_for_agent(&input.name, "this_mac", Some(resource))
+        .ask_for_agent(&input.name, "this_mac", Some(resource), None)
         .and_then(|ticket| serde_json::to_value(ticket).map_err(|_| ab_trust::Error::Unavailable))
         .map(Json)
         .map_err(|_| StatusCode::BAD_REQUEST)
@@ -109,8 +119,13 @@ async fn answer(
         .map(Json)
         .map_err(|_| StatusCode::GONE)
 }
-pub async fn ask_for_agent(home: &Path, name: &str) -> Result<Value, ClientError> {
-    exchange(home, "ask", Some(json!({"name": name}))).await
+pub async fn ask_for_agent(home: &Path, name: &str, identity: &str) -> Result<Value, ClientError> {
+    exchange(
+        home,
+        "ask",
+        Some(json!({"name": name, "identity": identity})),
+    )
+    .await
 }
 pub async fn ask_for_tailnet_agent(home: &Path, name: &str) -> Result<Value, ClientError> {
     exchange(home, "ask-tailnet", Some(json!({"name": name}))).await
@@ -216,10 +231,18 @@ pub fn approval_window(
         return None;
     }
     let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let launched = std::sync::Mutex::new(None::<std::time::Instant>);
     Some(Arc::new(move || {
-        if open.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        let Ok(mut last) = launched.lock() else {
+            return;
+        };
+        if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(3))
+            || open.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
             return;
         }
+        *last = Some(std::time::Instant::now());
+        drop(last);
         let bridge = std::env::current_exe().unwrap_or_default();
         let (helper_app, home, open) = (helper_app.clone(), home.clone(), open.clone());
         std::thread::spawn(move || {

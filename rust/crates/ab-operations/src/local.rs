@@ -30,6 +30,7 @@ mod outcomes;
 pub use outcomes::{CommandOutcome, PartOutcome, RetryAdvice};
 pub(crate) mod photos;
 mod queries;
+mod query_causes;
 mod status;
 use message_parts::resolvable;
 

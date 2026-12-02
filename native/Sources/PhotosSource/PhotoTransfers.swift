@@ -4,6 +4,8 @@ import CryptoKit
 import SourceSupport
 
 actor PhotoTransfers {
+    static let slots = 16
+    static let retainedFailures = 64
     private let directory: URL
     private var initialized = false
     private var jobs: [String: PhotoDownload] = [:]
@@ -37,12 +39,12 @@ actor PhotoTransfers {
         if args["transfer_id"] != .null {
             guard args["asset_id"] == .null, args["resource_index"] == .null, args["resource_key"] == .null, args["rendition"] == .null, args["network_access"] == .null, args["max_bytes"] == .null else { throw SourceFailure.invalid }
             let id = try string(args, "transfer_id")
-            guard owners[id] == principal, let job = jobs[id], let assetID = assets[id] else { throw SourceFailure.expired }
+            guard owners[id] == principal, let job = jobs[id], let assetID = assets[id] else { throw SourceFault(.expired, "transfer_expired") }
             do {
                 _ = try asset(assetID)
             } catch {
                 remove(id)
-                throw SourceFailure.expired
+                throw SourceFault(.expired, "asset_removed")
             }
             let offset = try integer(args, "offset", default: 0, maximum: 64 << 30)
             let length = try integer(args, "length", default: 128 << 10, maximum: 512 << 10, minimum: 1)
@@ -52,6 +54,8 @@ actor PhotoTransfers {
             }
             do {
                 return try job.read(id: id, offset: offset, length: length)
+            } catch let fault as SourceFault where fault.failure == .invalid {
+                throw fault
             } catch SourceFailure.invalid {
                 throw SourceFailure.invalid
             } catch {
@@ -68,26 +72,32 @@ actor PhotoTransfers {
             guard started.digest == digest else { throw SourceFailure.invalid }
             return .object(["transfer_id": .string(started.id), "state": .string("downloading"), "idle_expiry_s": .number(120), "max_lifetime_s": .number(86400)])
         }
-        guard jobs.count < 4 else { throw SourceFailure.unavailable }
-        let photo = try asset(string(args, "asset_id"))
+        settleFailures()
+        guard jobs.values.filter({ !$0.isFailed }).count < Self.slots else { throw SourceFault(.capacity, "transfer_capacity") }
+        let photo: PHAsset
+        do { photo = try asset(string(args, "asset_id")) } catch SourceFailure.invalid { throw SourceFault(.invalid, "asset_not_found") }
         let display = args["rendition"] == .null ? false : try string(args, "rendition", maximum: 16) == "display"
         guard args["rendition"] == .null || display else { throw SourceFailure.invalid }
         guard !display || (args["resource_index"] == .null && args["resource_key"] == .null) else { throw SourceFailure.invalid }
         guard !display || photo.mediaType == .image || photo.mediaType == .video else { throw SourceFailure.unsupported }
         let resources = PHAssetResource.assetResources(for: photo)
         let original = resources.firstIndex { $0.type == .photo || $0.type == .video || $0.type == .audio }
-        guard display || args["resource_index"] != .null || original != nil else { throw SourceFailure.unsupported }
+        guard display || args["resource_index"] != .null || original != nil else { throw SourceFault(.unsupported, "no_original") }
         let index = try integer(args, "resource_index", default: original ?? 0, maximum: 2_147_483_647)
-        guard display || index < resources.count else { throw SourceFailure.invalid }
+        guard display || index < resources.count else { throw SourceFault(.invalid, "resource_index") }
         if !display && args["resource_key"] != .null {
-            guard try string(args, "resource_key", maximum: 64) == resourceKey(resources[index], asset: photo) else { throw SourceFailure.conflict }
+            guard try string(args, "resource_key", maximum: 64) == resourceKey(resources[index], asset: photo) else { throw SourceFault(.conflict, "resource_changed") }
         }
         let network = try boolean(args, "network_access", default: false)
         let maximum = try integer(args, "max_bytes", default: 8 << 30, maximum: 64 << 30, minimum: 1)
         try Task.checkCancellation()
         if !initialized {
-            if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            do {
+                if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            } catch {
+                throw SourceFault(.unavailable, storageReason(error))
+            }
             initialized = true
         }
         let id = UUID().uuidString
@@ -119,7 +129,7 @@ actor PhotoTransfers {
         expire()
         try fields(args, ["transfer_id", "_principal", "_request"])
         let id = try string(args, "transfer_id")
-        guard owners[id] == (try string(args, "_principal")) else { throw SourceFailure.expired }
+        guard owners[id] == (try string(args, "_principal")) else { throw SourceFault(.expired, "transfer_expired") }
         remove(id)
         return .object(["released": .bool(true)])
     }
@@ -130,6 +140,13 @@ actor PhotoTransfers {
         assets.removeValue(forKey: id)
         lifetimes.removeValue(forKey: id)
         starts = starts.filter { $0.value.id != id }
+    }
+
+    private func settleFailures() {
+        let failed = lifetimes.filter { jobs[$0.key]?.isFailed == true }.sorted { $0.value.touched < $1.value.touched }
+        for (id, _) in failed.dropLast(Self.retainedFailures) {
+            remove(id)
+        }
     }
 
     private func expire() {
@@ -164,25 +181,32 @@ final class PhotoDownload: @unchecked Sendable {
     private var size = 0
     private var digest: String?
     private var failed = false
+    private var fault: SourceFault?
     private var progress = 0.0
 
     init(url: URL, maximum: Int) throws {
         self.url = url
         self.maximum = maximum
-        guard FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { throw SourceFailure.unavailable }
+        guard FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { throw SourceFault(.unavailable, storageReason(nil, at: url)) }
         do {
             file = try FileHandle(forUpdating: url)
             let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-            guard (attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600 else { throw SourceFailure.unavailable }
+            guard (attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600 else { throw SourceFault(.unavailable, "temporary_storage") }
             try FileManager.default.removeItem(at: url)
         } catch {
             try? file?.close()
             try? FileManager.default.removeItem(at: url)
-            throw SourceFailure.unavailable
+            throw SourceFault(.unavailable, storageReason(error))
         }
     }
 
     deinit { cancel() }
+
+    var isFailed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return failed
+    }
 
     func start(_ resource: PHAssetResource, network: Bool) {
         let options = PHAssetResourceRequestOptions()
@@ -191,7 +215,7 @@ final class PhotoDownload: @unchecked Sendable {
         let id = PHAssetResourceManager.default().requestData(for: resource, options: options) { [weak self] data in
             self?.append(data)
         } completionHandler: { [weak self] error in
-            self?.finish(failed: error != nil)
+            self?.finish(error: error)
         }
         lock.lock()
         request = id
@@ -205,9 +229,9 @@ final class PhotoDownload: @unchecked Sendable {
             do {
                 let data = try await displayJPEG(photo, network: network, limit: limit)
                 self?.append(data)
-                self?.finish(failed: false)
+                self?.finish(error: nil)
             } catch {
-                self?.finish(failed: true)
+                self?.finish(error: error)
             }
         }
         lock.lock()
@@ -232,15 +256,17 @@ final class PhotoDownload: @unchecked Sendable {
         }
         guard !failed, digest == nil else { return }
         do {
-            guard data.count <= maximum - size, let file else { throw SourceFailure.unavailable }
+            guard data.count <= maximum - size else { throw SourceFault(.unavailable, "max_bytes_exceeded") }
+            guard let file else { throw SourceFault(.unavailable, "temporary_storage") }
             if size / (8 << 20) != (size + data.count) / (8 << 20) || size == 0 {
                 let attributes = try FileManager.default.attributesOfFileSystem(forPath: url.deletingLastPathComponent().path)
-                guard let available = attributes[.systemFreeSize] as? NSNumber, available.int64Value > Int64(data.count) + (2 << 30) else { throw SourceFailure.unavailable }
+                guard let available = attributes[.systemFreeSize] as? NSNumber, available.int64Value > Int64(data.count) + (2 << 30) else { throw SourceFault(.unavailable, "disk_full") }
             }
             try file.write(contentsOf: data)
             hash.update(data: data)
             size += data.count
         } catch {
+            fault = error as? SourceFault ?? SourceFault(.unavailable, storageReason(error))
             failed = true
             try? file?.close()
             file = nil
@@ -249,10 +275,13 @@ final class PhotoDownload: @unchecked Sendable {
         }
     }
 
-    func finish(failed failure: Bool) {
+    func finish(error: (any Error)?) {
         lock.lock()
         defer { lock.unlock() }
-        if failure || size == 0 { failed = true }
+        if fault == nil, !failed {
+            if let error { fault = photosFault(error) } else if size == 0 { fault = SourceFault(.unavailable, "empty_resource") }
+        }
+        if error != nil || size == 0 { failed = true }
         if failed {
             try? file?.close()
             file = nil
@@ -265,12 +294,12 @@ final class PhotoDownload: @unchecked Sendable {
     func read(id: String, offset: Int, length: Int) throws -> JSON {
         lock.lock()
         defer { lock.unlock() }
-        guard !failed else { throw SourceFailure.unavailable }
+        guard !failed else { throw fault ?? SourceFault(.unavailable, "transfer_failed") }
         guard let digest else {
             return .object(["transfer_id": .string(id), "state": .string("downloading"), "received_bytes": .number(Double(size)), "progress": .number(progress)])
         }
-        guard offset <= size else { throw SourceFailure.invalid }
-        guard let reader = file else { throw SourceFailure.unavailable }
+        guard offset <= size else { throw SourceFault(.invalid, "offset_past_end") }
+        guard let reader = file else { throw SourceFault(.unavailable, "temporary_storage") }
         try reader.seek(toOffset: UInt64(offset))
         let bytes = try reader.read(upToCount: min(length, 64 << 10, size - offset)) ?? Data()
         return .object(["transfer_id": .string(id), "state": .string("ready"), "digest": .string(digest), "size": .number(Double(size)), "offset": .number(Double(offset)), "bytes": .string(bytes.base64EncodedString()), "eof": .bool(offset + bytes.count == size)])
@@ -288,4 +317,16 @@ final class PhotoDownload: @unchecked Sendable {
         task?.cancel()
         if let id { PHAssetResourceManager.default().cancelDataRequest(id) }
     }
+}
+
+func storageReason(_ error: (any Error)?, at url: URL? = nil) -> String {
+    if let error {
+        let reason = frameworkReason(error)
+        return reason == "disk_full" ? reason : "temporary_storage:" + frameworkError(error)
+    }
+    if let url, let attributes = try? FileManager.default.attributesOfFileSystem(forPath: url.deletingLastPathComponent().path),
+       let available = attributes[.systemFreeSize] as? NSNumber, available.int64Value < 2 << 30 {
+        return "disk_full"
+    }
+    return "temporary_storage"
 }

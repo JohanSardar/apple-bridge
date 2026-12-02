@@ -246,12 +246,13 @@ async fn connector_request_distinguishes_bad_input_from_a_full_queue() {
             .body(Body::from(json!({"name": name}).to_string()))
             .unwrap()
     };
-    for attempt in 0..4 {
+    for attempt in 0..8 {
         s.connectors
             .ask_for_agent(
                 &format!("Fixture {attempt}"),
                 "tailnet",
                 Some(format!("{}/mcp", s.origin)),
+                None,
             )
             .unwrap();
     }

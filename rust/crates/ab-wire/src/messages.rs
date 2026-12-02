@@ -273,7 +273,7 @@ impl IpcFrame {
             let allowed: &[&str] = match self.t.as_str() {
                 "Query" => &["t", "id", "op", "args", "deadline_ms"],
                 "QueryResult" => &["t", "id", "result_json", "blobs"],
-                "QueryError" => &["t", "id", "code"],
+                "QueryError" => &["t", "id", "code", "reason"],
                 _ => &["t", "id"],
             };
             fields.retain(|k, _| allowed.contains(&k.as_str()));

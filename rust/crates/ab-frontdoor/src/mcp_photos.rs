@@ -119,10 +119,18 @@ impl Call<'_> {
         if start.get("max_bytes").is_none() {
             start["max_bytes"] = json!(limit);
         }
-        let started = self
-            .invoke(operation, &json!({"args": start}))
-            .await
-            .map_err(|problem| problem.field("asset_id"))?;
+        let begun = Instant::now();
+        let started = loop {
+            match self.invoke(operation, &json!({"args": start})).await {
+                Err(problem) if begun.elapsed() <= WAIT => {
+                    let Some(wait) = backoff(&problem) else {
+                        return Err(problem.field("asset_id"));
+                    };
+                    tokio::time::sleep(wait).await;
+                }
+                started => break started.map_err(|problem| problem.field("asset_id"))?,
+            }
+        };
         let transfer = started["result_json"]["transfer_id"]
             .as_str()
             .ok_or_else(|| Problem::new("corrupt", "Photos returned no transfer"))?
@@ -147,8 +155,8 @@ impl Call<'_> {
                 )
                 .await
             {
-                Err(problem) if problem.code == "capacity" && begun.elapsed() <= WAIT => {
-                    tokio::time::sleep(Duration::from_millis(1100)).await;
+                Err(problem) if problem.code == "rate_limited" && begun.elapsed() <= WAIT => {
+                    tokio::time::sleep(backoff(&problem).unwrap_or(Duration::from_secs(1))).await;
                     continue;
                 }
                 read => read?,
@@ -233,6 +241,16 @@ impl Call<'_> {
             files.push(ab_operations::local::StagedPhoto { name, upload_id });
         }
         Ok(files)
+    }
+}
+
+fn backoff(problem: &Problem) -> Option<Duration> {
+    match problem.code.as_str() {
+        "rate_limited" => Some(Duration::from_millis(
+            problem.retry_after_ms.unwrap_or(1000),
+        )),
+        "capacity" => Some(Duration::from_millis(500)),
+        _ => None,
     }
 }
 

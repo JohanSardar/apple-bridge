@@ -589,7 +589,7 @@ fn connect_request(
         );
         return w
             .connectors
-            .ask_for_agent(&named, "tailnet", Some(format!("{origin}/mcp")))
+            .ask_for_agent(&named, "tailnet", Some(format!("{origin}/mcp")), None)
             .map_or_else(
                 |error| match error {
                     ab_trust::Error::Invalid => reject_with_message(

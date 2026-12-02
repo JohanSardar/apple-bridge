@@ -17,9 +17,9 @@ const POLL: Duration = Duration::from_millis(400);
 const FORWARD_LIMIT: Duration = Duration::from_mins(10);
 const NOT_RUNNING: &str =
     "Apple Bridge isn't running on this Mac. Run `bridge up` in a terminal, then try again.";
-const WAITING: &str = "Apple Bridge is waiting for you to click Allow on your Mac. Click Allow in the Apple Bridge panel, then try again.";
+const WAITING: &str = "Apple Bridge is showing an Allow panel at the top of the owner's screen. Ask them to click Allow there, then call this tool again. Approval needs no Terminal or typed command.";
 const DENIED: &str = "You chose Don't Allow on the Mac, so this agent can't use Apple Bridge. Restart the agent to ask again.";
-const NO_PANEL: &str = "Apple Bridge couldn't show its Allow panel on this Mac. Run `bridge connectors list` in a terminal to allow this agent.";
+const NO_PANEL: &str = "Apple Bridge couldn't show its Allow panel on this Mac yet. Call this tool again in a moment to show it.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Access {
@@ -263,12 +263,16 @@ impl Bridge {
     }
 
     async fn request_approval(&self) -> Access {
-        let (label, ssh) = self
+        let (label, ssh, identity) = self
             .agent
             .lock()
             .ok()
-            .and_then(|agent| agent.as_ref().map(|agent| (agent.label.clone(), agent.ssh)))
-            .unwrap_or_else(|| ("An agent".to_owned(), None));
+            .and_then(|agent| {
+                agent
+                    .as_ref()
+                    .map(|agent| (agent.label.clone(), agent.ssh, agent.key.clone()))
+            })
+            .unwrap_or_else(|| ("An agent".to_owned(), None, String::new()));
         let label = match ssh {
             Some(source) => {
                 let device = if ab_remote::tailscale::tailnet_address(source) {
@@ -295,7 +299,8 @@ impl Bridge {
         if self.address().await.is_none() {
             return Access::Unreachable(NOT_RUNNING);
         }
-        let Ok(ticket) = crate::connector::ask_for_agent(&self.home, &label).await else {
+        let Ok(ticket) = crate::connector::ask_for_agent(&self.home, &label, &identity).await
+        else {
             return Access::Unreachable(NO_PANEL);
         };
         let (Some(id), Some(secret)) = (ticket["id"].as_str(), ticket["secret"].as_str()) else {
@@ -541,4 +546,45 @@ fn launcher() -> Option<(String, String)> {
         pid = parent.trim().parse().ok()?;
     }
     None
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod approval_tests {
+    use super::identify;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn same_display_label_does_not_merge_distinct_local_agents() {
+        let home = tempfile::tempdir_in("/tmp").expect("short socket path");
+        std::fs::create_dir(home.path().join("run")).expect("run directory");
+        let listener = crate::connector::bind(home.path()).expect("connector socket");
+        let authority = Arc::new(ab_trust::Authority::open(home.path()).expect("authority"));
+        let queue = ab_frontdoor::web_connector::Connectors::new(authority);
+        queue.on_waiting(Arc::new(|| {}));
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let _server = tokio::spawn(crate::connector::serve(listener, queue.clone(), shutdown));
+
+        let first = identify(
+            "Codex",
+            Some(&("/Applications/Editor.app".into(), "Editor".into())),
+            None,
+        );
+        let second = identify(
+            "Codex",
+            Some(&("/tmp/Editor.app".into(), "Editor".into())),
+            None,
+        );
+        assert_ne!(first.key, second.key);
+        for agent in [first, second] {
+            crate::connector::ask_for_agent(home.path(), &agent.label, &agent.key)
+                .await
+                .expect("ask");
+        }
+        assert_eq!(
+            queue.pending().expect("pending").len(),
+            2,
+            "one pending approval per local agent identity",
+        );
+    }
 }

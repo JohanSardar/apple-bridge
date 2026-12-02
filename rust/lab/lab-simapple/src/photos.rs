@@ -10,7 +10,7 @@ const PREVIEW: &str = "/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpA
 pub(super) struct Library {
     favorite: bool,
     albums: BTreeMap<String, (String, BTreeSet<String>)>,
-    transfers: BTreeMap<String, (String, bool)>,
+    transfers: BTreeMap<String, (String, bool, bool)>,
 }
 
 impl Library {
@@ -28,7 +28,12 @@ impl Library {
             Ok(result) => {
                 json!({"t":"QueryResult","id":frame["id"],"result_json":result,"blobs":[]})
             }
-            Err(code) => json!({"t":"QueryError","id":frame["id"],"code":code}),
+            Err(fault) => match fault.split_once('/') {
+                Some((code, reason)) => {
+                    json!({"t":"QueryError","id":frame["id"],"code":code,"reason":reason})
+                }
+                None => json!({"t":"QueryError","id":frame["id"],"code":fault}),
+            },
         }))
     }
 
@@ -165,11 +170,15 @@ impl Library {
             ),
             "photos.fetch" => {
                 if let Some(transfer) = args["transfer_id"].as_str() {
-                    let Some((owner, display)) = self.transfers.get(transfer) else {
-                        return Err("expired");
+                    let Some((owner, display, in_cloud)) = self.transfers.get(transfer) else {
+                        return Err("expired/transfer_expired");
                     };
                     if owner != principal {
-                        return Err("expired");
+                        return Err("expired/transfer_expired");
+                    }
+                    if *in_cloud {
+                        self.transfers.remove(transfer);
+                        return Err("unavailable/icloud_network_required");
                     }
                     let content = if *display {
                         STANDARD.decode(PREVIEW).map_err(|_| "corrupt")?
@@ -193,13 +202,13 @@ impl Library {
                     .iter()
                     .any(|asset| asset["id"] == args["asset_id"])
                 {
-                    return Err("invalid");
+                    return Err("invalid/asset_not_found");
                 }
                 if args["resource_key"]
                     .as_str()
                     .is_some_and(|key| key != "0".repeat(64))
                 {
-                    return Err("conflict");
+                    return Err("conflict/resource_changed");
                 }
                 let display = match args["rendition"].as_str() {
                     None => false,
@@ -207,8 +216,11 @@ impl Library {
                     Some(_) => return Err("invalid"),
                 };
                 let transfer = id("photo").map_err(|_| "unavailable")?;
+                let in_cloud = args["asset_id"] == "video-fixture"
+                    && !display
+                    && args["network_access"] != true;
                 self.transfers
-                    .insert(transfer.clone(), (principal.into(), display));
+                    .insert(transfer.clone(), (principal.into(), display, in_cloud));
                 Ok(
                     json!({"transfer_id":transfer,"state":"downloading","idle_expiry_s":120,"max_lifetime_s":86400}),
                 )
@@ -218,10 +230,10 @@ impl Library {
                 if self
                     .transfers
                     .get(transfer)
-                    .map(|(owner, _)| owner.as_str())
+                    .map(|(owner, _, _)| owner.as_str())
                     != Some(principal)
                 {
-                    return Err("expired");
+                    return Err("expired/transfer_expired");
                 }
                 self.transfers.remove(transfer);
                 Ok(json!({"released":true}))

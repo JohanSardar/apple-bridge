@@ -1076,11 +1076,10 @@ fn photos_permission_request_reaches_the_helper_and_cleans_reports() -> Check {
         let arguments = std::fs::read_to_string(&log)?;
         let arguments: Vec<_> = arguments.lines().collect();
         assert_eq!(
-            &arguments[..9],
+            &arguments[..8],
             [
                 "-n",
                 "-W",
-                "-g",
                 "-a",
                 "/PhotosProof.app",
                 "--args",
@@ -1089,7 +1088,7 @@ fn photos_permission_request_reaches_the_helper_and_cleans_reports() -> Check {
                 "--report",
             ]
         );
-        assert!(!Path::new(arguments[9]).exists());
+        assert!(!Path::new(arguments[8]).exists());
     }
     Ok(())
 }

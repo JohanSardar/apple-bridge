@@ -75,10 +75,7 @@ pub fn terminal_qr(text: &str) -> Result<String, Error> {
 }
 
 pub fn permission_arguments(app: &str, name: &str, report: &Path) -> Vec<String> {
-    let mut arguments: Vec<String> = ["-n", "-W", "-g", "-a"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let mut arguments: Vec<String> = ["-n", "-W", "-a"].into_iter().map(str::to_owned).collect();
     arguments.push(helper_or_default(app));
     arguments.extend(["--args", "permission-request"].map(str::to_owned));
     arguments.push(name.to_owned());
@@ -205,10 +202,7 @@ pub const GUIDE_STEPS: [&str; 9] = [
 const GUIDE_TIMEOUT: Duration = Duration::from_hours(1);
 
 pub fn guide_arguments(app: &str, steps: &[&str], report: &Path) -> Vec<String> {
-    let mut arguments: Vec<String> = ["-n", "-W", "-g", "-a"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let mut arguments: Vec<String> = ["-n", "-W", "-a"].into_iter().map(str::to_owned).collect();
     arguments.push(helper_or_default(app));
     arguments.extend(["--args", "permission-guide", "--report"].map(str::to_owned));
     arguments.push(report.to_string_lossy().into_owned());
@@ -330,7 +324,6 @@ mod tests {
             [
                 "-n",
                 "-W",
-                "-g",
                 "-a",
                 "/Apps/Helper.app",
                 "--args",
@@ -341,7 +334,7 @@ mod tests {
             ]
         );
         let defaults = permission_arguments("", "camera", report);
-        assert!(defaults[4].ends_with("Applications/AppleBridgeDev/AppleBridgeHelper.app"));
+        assert!(defaults[3].ends_with("Applications/AppleBridgeDev/AppleBridgeHelper.app"));
     }
 
     #[test]
@@ -386,9 +379,7 @@ mod tests {
         assert_eq!(states["camera"], "granted");
         let argv = std::fs::read_to_string(&log)?;
         assert!(
-            argv.starts_with(
-                "-n\n-W\n-g\n-a\n/H.app\n--args\npermission-request\ncamera\n--report\n"
-            )
+            argv.starts_with("-n\n-W\n-a\n/H.app\n--args\npermission-request\ncamera\n--report\n")
         );
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
         Ok(())
@@ -412,7 +403,7 @@ mod tests {
             let arguments = std::fs::read_to_string(&seen)?;
             assert!(
                 arguments.starts_with(&format!(
-                    "-n\n-W\n-g\n-a\n/H.app\n--args\npermission-request\n{name}\n--report\n"
+                    "-n\n-W\n-a\n/H.app\n--args\npermission-request\n{name}\n--report\n"
                 )),
                 "{arguments}"
             );

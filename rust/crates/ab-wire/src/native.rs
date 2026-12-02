@@ -17,6 +17,7 @@ use std::{
 pub const PROTOCOL: &str = "native/1";
 pub const VERSION: u64 = 1;
 pub const MAX_FRAME: usize = 262_144;
+pub const MAX_QUERY_RESULT_FRAME: usize = crate::framing::MAX_QUERY_FRAME;
 
 type Raw = Box<RawValue>;
 
@@ -186,6 +187,8 @@ pub struct QueryResult {
 pub struct QueryError {
     pub id: String,
     pub code: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -347,10 +350,13 @@ fn raw_text(value: &str) -> Result<Raw, ErrorCode> {
 
 impl Frame {
     pub fn decode(bytes: &[u8]) -> Result<Self, ErrorCode> {
-        if bytes.is_empty() || bytes.len() > MAX_FRAME {
+        if bytes.is_empty() || bytes.len() > MAX_QUERY_RESULT_FRAME {
             return Err(ErrorCode::Capacity);
         }
         let Envelope(tag) = serde_json::from_slice(bytes).map_err(|_| ErrorCode::Invalid)?;
+        if bytes.len() > MAX_FRAME && tag != "QueryResult" {
+            return Err(ErrorCode::Capacity);
+        }
         Ok(match tag.as_str() {
             "Hello" => {
                 let hello: HelloIn = body(bytes)?;
@@ -447,7 +453,12 @@ impl Frame {
             Self::Restart => tagged("Restart", &Empty {}),
             Self::Close => tagged("Close", &Empty {}),
         }?;
-        if json.is_empty() || json.len() > MAX_FRAME {
+        let limit = if matches!(self, Self::QueryResult(_)) {
+            MAX_QUERY_RESULT_FRAME
+        } else {
+            MAX_FRAME
+        };
+        if json.is_empty() || json.len() > limit {
             return Err(ErrorCode::Capacity);
         }
         let mut out = u32::try_from(json.len())
@@ -469,7 +480,7 @@ pub fn read_frame<R: Read>(reader: &mut R) -> Result<Frame, ErrorCode> {
         .read_exact(&mut header)
         .map_err(|_| ErrorCode::Unavailable)?;
     let size = usize::try_from(u32::from_be_bytes(header)).map_err(|_| ErrorCode::Capacity)?;
-    if size == 0 || size > MAX_FRAME {
+    if size == 0 || size > MAX_QUERY_RESULT_FRAME {
         return Err(ErrorCode::Capacity);
     }
     let mut bytes = vec![0_u8; size];
@@ -640,6 +651,7 @@ impl QueryError {
             t: "QueryError".into(),
             id: self.id,
             code: self.code,
+            reason: self.reason,
             ..IpcFrame::default()
         }
     }

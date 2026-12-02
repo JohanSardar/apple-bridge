@@ -188,9 +188,17 @@ async fn rate_limit_is_retryable_json_with_retry_after() {
         .await
         .unwrap();
     assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+    let error = error(response, StatusCode::TOO_MANY_REQUESTS).await;
+    let wait = error["retry_after_ms"].as_u64().unwrap();
+    assert!((1..=1000).contains(&wait), "{error}");
     assert_eq!(
-        error(response, StatusCode::TOO_MANY_REQUESTS).await,
-        json!({"code": "rate_limited", "message": "rate limited", "retryable": true})
+        error,
+        json!({
+            "code": "rate_limited",
+            "message": format!("too many requests; retry after {wait} ms"),
+            "retryable": true,
+            "retry_after_ms": wait,
+        })
     );
 }
 
@@ -311,4 +319,73 @@ async fn blob_failures_use_json_and_preserve_range_metadata() {
         }
         assert_eq!(error(response, status).await["code"], code, "{path}");
     }
+}
+
+async fn exhausted_router() -> Router {
+    let app = router(None, 1);
+    let response = app
+        .clone()
+        .oneshot(
+            request("GET", "/v1/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    app
+}
+
+async fn mcp_call(app: Router, name: &str, arguments: Value) -> Response {
+    app.oneshot(
+        request("POST", "/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2025-03-26")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments}
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn over_budget_non_transfer_route_rejects_before_polling_body() {
+    let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let body_polled = polled.clone();
+    let body = Body::from_stream(futures_util::stream::once(async move {
+        body_polled.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok::<Bytes, Infallible>(Bytes::from_static(b"fixture"))
+    }));
+    let response = exhausted_router()
+        .await
+        .oneshot(request("GET", "/v1/openapi.json").body(body).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(!polled.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn mcp_photos_download_describes_icloud_as_opt_out() {
+    let response = mcp_call(
+        router(None, 100),
+        "apple_describe",
+        json!({"operation": "photos.download"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let reply: Value = serde_json::from_slice(&bytes).unwrap();
+    let description = reply["result"]["structuredContent"]["arguments"]["properties"]
+        ["network_access"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(description.contains("Default true"), "{description}");
 }

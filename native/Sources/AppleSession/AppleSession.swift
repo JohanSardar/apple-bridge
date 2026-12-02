@@ -36,7 +36,7 @@ public actor AppleSession {
         guard link == nil, !prefix.isEmpty, !source.isEmpty, !registeredBlobReaders.keys.contains(where: { $0.hasPrefix(prefix) || prefix.hasPrefix($0) }) else { throw SourceFailure.conflict }
         registeredBlobReaders[prefix] = RegisteredBlobReader(source: source, read: reader)
     }
-    private var queryTasks: [String: Task<Void, Never>] = [:]
+    private var queryTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     private var frameTasks: [UUID: Task<Void, Never>] = [:]
     let sources: SessionSources.Builtins
     var contacts: ContactsSource { sources.contacts }
@@ -67,7 +67,7 @@ public actor AppleSession {
         lastStatus = .null
         for task in frameTasks.values { task.cancel() }
         frameTasks = [:]
-        for task in queryTasks.values { task.cancel() }; queryTasks = [:]
+        for running in queryTasks.values { running.task.cancel() }; queryTasks = [:]
     }
 
     private var allSources: [any Source] { [source, calendar] + additionalSources.values }
@@ -89,49 +89,67 @@ public actor AppleSession {
 
     private func launchFrame(_ frame: JSON) {
         let id = UUID()
-        frameTasks[id] = Task {
+        frameTasks[id] = Task(executorPreference: BlockingWorkExecutor.frames) { [self] in
             switch frame["t"].string {
             case "BlobRead": await readBlob(frame)
             case "Primitive": await nativePrimitive(frame)
             default: break
             }
-            frameTasks.removeValue(forKey: id)
+            await forgetFrame(id)
         }
+    }
+
+    private func forgetFrame(_ id: UUID) {
+        frameTasks.removeValue(forKey: id)
     }
 
     private func transmit(_ frame: JSON) {
         try? link?.send(frame)
     }
 
-    private func query(_ frame: JSON) async {
-        guard !Task.isCancelled else { return }
-        let id = frame["id"]
-        if let handler = queryHandlers[frame["op"].string] {
-            do {
-                let output = try await handler(frame["args"])
-                var result = output.result
-                var blobs: [JSON] = output.blobs.map(\.wireReference)
-                if frame["op"].string == "speech.synthesize", let reference = try cacheQueryAudio(&result) { blobs = [reference] }
-                guard !Task.isCancelled else { return }
-                let encoded = try JSONEncoder().encode(result)
-                guard encoded.count <= 1 << 20 else { throw SourceFailure.invalid }
-                guard output.blobs.count <= 16, output.blobs.allSatisfy({ $0.size <= 64 << 20 && !$0.handle.isEmpty }) else { throw SourceFailure.invalid }
+    private struct QueryTooLarge: Error {}
 
-                transmit(.object(["t": .string("QueryResult"), "id": id, "result_json": result, "blobs": .array(blobs)]))
-            } catch {
-                let code = error is CancellationError ? "deadline" : (error as? SourceFailure == .permissionMissing ? "forbidden" : errorCode(error))
-                transmit(.object(["t": .string("QueryError"), "id": id, "code": .string(code)]))
+    private func query(_ frame: JSON, token: UUID) async {
+        let id = frame["id"].string
+        let reply: JSON
+        do {
+            let output: QueryOutput
+            if let handler = queryHandlers[frame["op"].string] {
+                output = try await handler(frame["args"])
+            } else if frame["op"].string == "helper.version" {
+                let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development"
+                output = QueryOutput(result: .object(["version": .string(version), "helper_build": .string("m1-session"), "protocol": .string("ipc/1")]))
+            } else {
+                throw SourceFailure.unsupported
             }
-            return
+            var result = output.result
+            var blobs: [JSON] = output.blobs.map(\.wireReference)
+            if frame["op"].string == "speech.synthesize", let reference = try cacheQueryAudio(&result) { blobs = [reference] }
+            guard output.blobs.count <= 16, output.blobs.allSatisfy({ $0.size <= 64 << 20 && !$0.handle.isEmpty }) else { throw SourceFailure.invalid }
+            let answer = JSON.object(["t": .string("QueryResult"), "id": .string(id), "result_json": result, "blobs": .array(blobs)])
+            guard try JSONEncoder().encode(result).count <= 1 << 20,
+                  try JSONEncoder().encode(answer).count <= NativeWire.maximumQueryResultFrame else { throw QueryTooLarge() }
+            reply = answer
+        } catch {
+            if error is QueryTooLarge {
+                reply = .object(["t": .string("QueryError"), "id": .string(id), "code": .string("too_large")])
+            } else {
+                reply = queryFailure(.string(id), error)
+            }
         }
-        guard frame["op"].string == "helper.version" else {
-            transmit(.object(["t": .string("QueryError"), "id": id, "code": .string("unsupported")]))
-            return
+        finishQuery(id, token: token, reply: reply)
+    }
+
+    private func finishQuery(_ id: String, token: UUID, reply: JSON) {
+        guard queryTasks[id]?.token == token else { return }
+        queryTasks.removeValue(forKey: id)
+        guard let link else { return }
+        do {
+            if reply["t"].string == "QueryResult" { try link.sendQueryResult(reply) } else { try link.send(reply) }
+        } catch SourceFailure.unavailable {
+        } catch {
+            try? link.send(.object(["t": .string("QueryError"), "id": .string(id), "code": .string("too_large")]))
         }
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development"
-        let result = JSON.object(["version": .string(version), "helper_build": .string("m1-session"), "protocol": .string("ipc/1")])
-        guard !Task.isCancelled else { return }
-        transmit(.object(["t": .string("QueryResult"), "id": id, "result_json": result, "blobs": .array([])]))
     }
 
     func cacheQueryAudio(_ result: inout JSON) throws -> JSON? {
@@ -200,7 +218,7 @@ public actor AppleSession {
         } catch {
             guard link === connection, !Task.isCancelled else { return }
             let code: String
-            if case SourceFailure.permissionMissing = error { code = "permission_missing" } else { code = errorCode(error) }
+            if SourceFault.from(error).failure == .permissionMissing { code = "permission_missing" } else { code = errorCode(error) }
             try? connection.send(NativeSessionFrame.primitiveError(id: id, code: code))
         }
     }
@@ -215,8 +233,13 @@ public actor AppleSession {
                 transmit(.object(["t": .string("QueryError"), "id": frame["id"], "code": .string("conflict")]))
                 return
             }
-            queryTasks[id] = Task { await query(frame); queryTasks.removeValue(forKey: id) }
-        case "QueryCancel": queryTasks[frame["id"].string]?.cancel()
+            let token = UUID()
+            queryTasks[id] = (token, Task(executorPreference: BlockingWorkExecutor.queries) { [self] in await query(frame, token: token) })
+        case "QueryCancel":
+            let id = frame["id"].string
+            guard let running = queryTasks.removeValue(forKey: id) else { return }
+            running.task.cancel()
+            transmit(.object(["t": .string("QueryError"), "id": .string(id), "code": .string("deadline")]))
         case "Restart":
             restartRequested = true
             throw SourceFailure.unavailable
@@ -298,13 +321,23 @@ public actor AppleSession {
     }
 
     private func errorCode(_ error: any Error) -> String {
-        switch error {
-        case SourceFailure.conflict: return "conflict"
-        case SourceFailure.expired: return "expired"
-        case SourceFailure.unsupported: return "unsupported"
-        case SourceFailure.capabilityUnproven: return "capability_unproven"
-        case SourceFailure.invalid: return "invalid"
+        switch SourceFault.from(error).failure {
+        case .conflict: return "conflict"
+        case .expired: return "expired"
+        case .unsupported: return "unsupported"
+        case .capabilityUnproven: return "capability_unproven"
+        case .invalid: return "invalid"
+        case .capacity: return "capacity"
         default: return "unavailable"
         }
+    }
+
+    private func queryFailure(_ id: JSON, _ error: any Error) -> JSON {
+        if error is CancellationError { return .object(["t": .string("QueryError"), "id": id, "code": .string("deadline")]) }
+        let fault = SourceFault.from(error)
+        let code = fault.failure == .permissionMissing ? "forbidden" : errorCode(fault)
+        var frame: [String: JSON] = ["t": .string("QueryError"), "id": id, "code": .string(code)]
+        if !fault.reason.isEmpty { frame["reason"] = .string(String(fault.reason.prefix(160))) }
+        return .object(frame)
     }
 }

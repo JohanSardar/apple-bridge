@@ -60,7 +60,7 @@ impl Frame {
             (Protocol::Ipc, "Capture") => CAPTURE_FRAME_FIELDS,
             (Protocol::Ipc, "Query") => &["t", "id", "op", "args", "deadline_ms"],
             (Protocol::Ipc, "QueryResult") => &["t", "id", "result_json", "blobs"],
-            (Protocol::Ipc, "QueryError") => &["t", "id", "code"],
+            (Protocol::Ipc, "QueryError") => &["t", "id", "code", "reason"],
             (Protocol::Ipc, "QueryCancel") => &["t", "id"],
             (Protocol::Ipc, _) => fields::I_P_C_FRAME_FIELDS,
             (Protocol::Feed, "Batch") => BATCH_FRAME_FIELDS,

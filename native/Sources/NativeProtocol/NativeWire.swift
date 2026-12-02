@@ -4,8 +4,10 @@ import SourceSupport
 
 public final class NativeWire: @unchecked Sendable {
     public static let maximumFrame = 256 * 1024
+    public static let maximumQueryResultFrame = (1 << 20) + (64 << 10)
     private let descriptor: Int32
     private let writeLock = NSLock()
+    private let reads = DispatchQueue(label: "AppleBridge.NativeWire.reads")
 
     public init(descriptor: Int32) throws {
         var kind: Int32 = 0
@@ -30,6 +32,12 @@ public final class NativeWire: @unchecked Sendable {
         guard case .object = value else { throw SourceFailure.invalid }
         try Self.validateKeys(bytes)
         return value
+    }
+
+    public func receiveOffPool() async throws -> JSON {
+        try await withCheckedThrowingContinuation { continuation in
+            reads.async { continuation.resume(with: Result { try self.receive() }) }
+        }
     }
 
     private static func validateKeys(_ data: Data) throws {
@@ -63,9 +71,9 @@ public final class NativeWire: @unchecked Sendable {
         }
     }
 
-    public func send(_ value: JSON) throws {
+    public func send(_ value: JSON, limit: Int = maximumFrame) throws {
         let body = try JSONEncoder().encode(value)
-        guard !body.isEmpty, body.count <= Self.maximumFrame else { throw SourceFailure.invalid }
+        guard !body.isEmpty, body.count <= limit else { throw SourceFailure.invalid }
         var length = UInt32(body.count).bigEndian
         var bytes = withUnsafeBytes(of: &length) { Data($0) }
         bytes.append(body)

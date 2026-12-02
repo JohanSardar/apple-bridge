@@ -154,7 +154,7 @@ func displayJPEG(_ photo: PHAsset, network: Bool, limit: Int) async throws -> Da
             guard CGImageDestinationFinalize(destination) else { throw SourceFailure.unavailable }
             if data.length <= limit { return data as Data }
         }
-        guard max(image.width, image.height) > 512 else { throw SourceFailure.unavailable }
+        guard max(image.width, image.height) > 512 else { throw SourceFault(.unavailable, "display_too_large") }
         image = try scaled(image, by: 0.8)
     }
 }
@@ -189,8 +189,12 @@ private func requestedImage(_ photo: PHAsset, target: CGSize, resize: PHImageReq
                     request.finish(.failure(CancellationError()))
                 } else if let result, let cgImage = largestImage(result) {
                     request.finish(.success(cgImage))
+                } else if let error = info?[PHImageErrorKey] as? Error {
+                    request.finish(.failure(photosFault(error)))
+                } else if !network, (info?[PHImageResultIsInCloudKey] as? Bool) == true {
+                    request.finish(.failure(SourceFault(.unavailable, "icloud_network_required")))
                 } else {
-                    request.finish(.failure(SourceFailure.unavailable))
+                    request.finish(.failure(SourceFault(.unavailable, "image_unavailable")))
                 }
             }
             request.started(id)

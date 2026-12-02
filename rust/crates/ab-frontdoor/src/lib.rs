@@ -74,7 +74,7 @@ pub struct Frontdoor {
     pub service: Arc<Service>,
     pub config: Config,
     pub audit: Arc<dyn Audit>,
-    rates: Mutex<HashMap<String, (Instant, u32)>>,
+    rates: Rates,
     mcp_failures: Mutex<HashMap<(String, String), Instant>>,
 }
 impl Frontdoor {
@@ -176,6 +176,8 @@ struct RestError<'a> {
     field_error: Option<FieldError>,
     #[serde(skip_serializing_if = "Option::is_none")]
     current: Option<&'a serde_json::value::RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_ms: Option<u64>,
 }
 
 impl RestError<'_> {
@@ -200,20 +202,25 @@ fn http_problem(status: StatusCode, code: &str, message: &str, retryable: bool) 
         retryable,
         field_error: None,
         current: None,
+        retry_after_ms: None,
     }
     .response(status)
 }
 
-fn rate_limited() -> Response {
-    let mut response = http_problem(
-        StatusCode::TOO_MANY_REQUESTS,
-        "rate_limited",
-        "rate limited",
-        true,
-    );
+fn rate_limited(wait: Duration) -> Response {
+    let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(1000).max(1);
+    let mut response = RestError {
+        code: "rate_limited",
+        message: &format!("too many requests; retry after {wait_ms} ms"),
+        retryable: true,
+        field_error: None,
+        current: None,
+        retry_after_ms: Some(wait_ms),
+    }
+    .response(StatusCode::TOO_MANY_REQUESTS);
     response
         .headers_mut()
-        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+        .insert(header::RETRY_AFTER, wait_ms.div_ceil(1000).into());
     response
 }
 
@@ -226,6 +233,9 @@ pub fn problem(error: Error) -> Response {
         Code::Conflict | Code::Reset | Code::IdReused => StatusCode::CONFLICT,
         Code::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         Code::Capacity => StatusCode::INSUFFICIENT_STORAGE,
+        Code::RateLimited => {
+            return rate_limited(Duration::from_millis(error.retry_after_ms.unwrap_or(1000)));
+        }
         Code::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
         Code::Unsupported => StatusCode::UNPROCESSABLE_ENTITY,
         Code::Corrupt => StatusCode::INTERNAL_SERVER_ERROR,
@@ -248,6 +258,7 @@ pub fn problem(error: Error) -> Response {
         retryable: error.retryable,
         field_error,
         current,
+        retry_after_ms: None,
     }
     .response(status);
     if status == StatusCode::UNAUTHORIZED {
@@ -347,6 +358,56 @@ async fn authenticated_body(
     Ok((bytes, principal))
 }
 
+const TRANSFER_REQUESTS_PER_SECOND: u32 = 2000;
+
+type Rates = Mutex<HashMap<String, (Instant, u32)>>;
+
+fn admit(rates: &Rates, key: String, per_second: u32) -> Result<(), Box<Response>> {
+    let mut rates = rates
+        .lock()
+        .map_err(|_| Box::new(problem(Code::Unavailable.into())))?;
+    rates.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(1));
+    let rate = rates.entry(key).or_insert((Instant::now(), 0));
+    if rate.1 >= per_second {
+        return Err(Box::new(rate_limited(
+            Duration::from_secs(1).saturating_sub(rate.0.elapsed()),
+        )));
+    }
+    rate.1 += 1;
+    Ok(())
+}
+
+fn transfer_continuation(route: &str, path: &str, body: &[u8]) -> bool {
+    let continues = |operation: &str, args: &serde_json::Value| match operation {
+        "photos.release" => true,
+        "photos.fetch" => args.get("transfer_id").is_some(),
+        _ => false,
+    };
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    match route {
+        "/v1/op/{name}" => path
+            .strip_prefix("/v1/op/")
+            .is_some_and(|operation| continues(operation, &body["args"])),
+        "/mcp" => {
+            let call = &body["params"]["arguments"];
+            body["method"] == "tools/call"
+                && body["params"]["name"] == "apple_read"
+                && call["operation"].as_str().is_some_and(|operation| {
+                    let internal = mcp_registry::internal_name(operation);
+                    let name = if internal.is_empty() {
+                        operation
+                    } else {
+                        &internal
+                    };
+                    continues(name, &call["arguments"])
+                })
+        }
+        _ => false,
+    }
+}
+
 async fn guard(State(frontdoor): State<Arc<Frontdoor>>, request: Request, next: Next) -> Response {
     let host = request
         .headers()
@@ -379,30 +440,18 @@ async fn guard(State(frontdoor): State<Arc<Frontdoor>>, request: Request, next: 
         Ok(principal) => principal,
         Err(error) => return authentication_problem(error, frontdoor.config.public, host),
     };
-    let allowed = match frontdoor.rates.lock() {
-        Ok(mut rates) => {
-            rates.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(1));
-            let rate = rates
-                .entry(principal.id.clone())
-                .or_insert((Instant::now(), 0));
-            rate.1 += 1;
-            rate.1 <= frontdoor.config.requests_per_second
-        }
-        Err(_) => return problem(Code::Unavailable.into()),
-    };
-    if !allowed {
-        return rate_limited();
-    }
     let method = request.method().to_string();
     let route = request
         .extensions()
         .get::<axum::extract::MatchedPath>()
         .map_or_else(|| "unmatched".into(), |path| path.as_str().to_owned());
-    let limit = if route == "/v1/blobs" && method == "POST" {
-        100 << 20
-    } else {
-        1 << 20
-    };
+    let upload = route == "/v1/blobs" && method == "POST";
+    let classified = matches!(route.as_str(), "/mcp" | "/v1/op/{name}");
+    let general = frontdoor.config.requests_per_second;
+    if !classified && let Err(response) = admit(&frontdoor.rates, principal.id.clone(), general) {
+        return *response;
+    }
+    let limit = if upload { 100 << 20 } else { 1 << 20 };
     let (mut parts, body) = request.into_parts();
     let host = parts
         .headers
@@ -413,6 +462,20 @@ async fn guard(State(frontdoor): State<Arc<Frontdoor>>, request: Request, next: 
             Ok(result) => result,
             Err(response) => return *response,
         };
+    if classified {
+        let admitted = if transfer_continuation(&route, parts.uri.path(), &bytes) {
+            admit(
+                &frontdoor.rates,
+                format!("{}\ntransfer", principal.id),
+                TRANSFER_REQUESTS_PER_SECOND,
+            )
+        } else {
+            admit(&frontdoor.rates, principal.id.clone(), general)
+        };
+        if let Err(response) = admitted {
+            return *response;
+        }
+    }
     let principal_id = principal.id.clone();
     parts.extensions.insert(principal);
     let body = if route == "/v1/blobs" || route == "/v1/op/{name}" {

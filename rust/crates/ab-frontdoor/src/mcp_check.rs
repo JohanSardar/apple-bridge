@@ -16,6 +16,7 @@ pub(crate) struct Details {
     pub example: Option<Value>,
     pub hint: Option<String>,
     pub retryable: bool,
+    pub retry_after_ms: Option<u64>,
     pub current: Option<Value>,
     pub candidates: Option<Value>,
 }
@@ -87,6 +88,7 @@ impl Problem {
             ("hint", self.hint.clone().map(Value::String)),
             ("current", self.current.clone()),
             ("candidates", self.candidates.clone()),
+            ("retry_after_ms", self.retry_after_ms.map(Value::from)),
         ];
         for (key, value) in optional {
             if let Some(value) = value {
@@ -416,8 +418,29 @@ pub(crate) fn from_error(
         .unwrap_or_else(|| "failed".into());
     let mut problem = Problem::new(&code, error.message.clone());
     problem.retryable = error.retryable;
+    problem.retry_after_ms = error.retry_after_ms;
     if let Some(operation) = operation {
         problem = problem.operation(&operation.name);
+    }
+    let stated = error.states_cause()
+        && operation.is_none_or(|o| !o.changes || o.read_only())
+        && (error.code != Code::Conflict || error.current.is_none())
+        && !matches!(
+            error.code,
+            Code::Invalid
+                | Code::NotFound
+                | Code::Unauthorized
+                | Code::IdReused
+                | Code::Indeterminate
+        );
+    if stated
+        && (error.code != Code::Forbidden
+            || operation.is_none_or(|o| {
+                o.scope.is_empty() || crate::mcp_registry::can(principal, &o.scope)
+            }))
+    {
+        problem.message = public_operations(&problem.message);
+        return problem;
     }
     problem = match error.code {
         Code::Unauthorized | Code::Forbidden => access_problem(problem, operation, principal),
@@ -457,12 +480,46 @@ pub(crate) fn from_error(
         Code::Capacity => problem
             .problem("the Mac is busy or out of space for this request")
             .hint("Wait a little and retry."),
+        Code::RateLimited => {
+            let wait = error.retry_after_ms.unwrap_or(1000);
+            problem
+                .problem("this agent sent too many requests in the last second")
+                .hint(format!(
+                    "Wait {wait} ms (retry_after_ms), then retry the same call. Reading an open photos.download transfer is not limited."
+                ))
+        }
         Code::Reset => problem
             .problem("the paging cursor is no longer valid")
             .hint("Start again from the first page."),
         _ => problem,
     };
     problem
+}
+
+fn public_operations(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        let name = word.trim_end_matches('.');
+        let tail = &word[name.len()..];
+        if name.split('.').count() == 2 && name.split('.').all(|part| !part.is_empty()) {
+            out.push_str(&crate::mcp_registry::public_name(name));
+        } else {
+            out.push_str(name);
+        }
+        out.push_str(tail);
+        word.clear();
+    };
+    for c in text.chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.' {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
 }
 
 fn access_problem(

@@ -6,12 +6,13 @@ import SourceSupport
 public enum VisionQueries {
     public static func run(_ operation: String, args: JSON) async throws -> JSON {
         let data = try queryDocument(args)
-        guard Set(args.object.keys).isSubset(of: ["data_base64", "file", "languages"]),
-              let image = CGImageSourceCreateWithData(data as CFData, nil),
+        guard Set(args.object.keys).isSubset(of: ["data_base64", "file", "languages"]) else { throw SourceFailure.invalid }
+        guard let image = CGImageSourceCreateWithData(data as CFData, nil),
               let properties = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
               let height = properties[kCGImagePropertyPixelHeight] as? Int,
-              width > 0, height > 0, width <= 16000, height <= 16000, width * height <= 40000000 else { throw SourceFailure.invalid }
+              width > 0, height > 0 else { throw SourceFault(.invalid, "image_unreadable") }
+        guard width <= 16000, height <= 16000, width * height <= 40000000 else { throw SourceFault(.invalid, "image_too_large") }
         try Task.checkCancellation()
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
