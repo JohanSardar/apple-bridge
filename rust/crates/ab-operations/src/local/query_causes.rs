@@ -375,6 +375,10 @@ fn from_code(operation: &str, code: &str) -> (String, bool) {
             format!("{source} on the Mac has no record matching this request."),
             false,
         ),
+        "too_large" => (
+            "The result is too large for one response. Ask for less, such as a smaller page, a shorter range or a smaller chunk.".to_owned(),
+            false,
+        ),
         _ => (
             format!("{source} on the Mac failed to run {operation} ({code})."),
             false,

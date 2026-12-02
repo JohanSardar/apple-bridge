@@ -139,14 +139,14 @@ public actor NativeServer {
         defer { wire = nil }
         try await withThrowingTaskGroup(of: Void.self) { group in
             while !Task.isCancelled {
-                let frame = try await Task.detached { try link.receive() }.value
+                let frame = try await link.receiveOffPool()
                 let hello = frame["t"].string == "Hello"
                 guard hello == !opened else { throw SourceFailure.invalid }
                 if hello {
                     try link.send(await handle(frame))
                     if !opened { throw SourceFailure.invalid }
                 } else {
-                    group.addTask { try link.send(await self.handle(frame)) }
+                    group.addTask(executorPreference: BlockingWorkExecutor.frames) { try link.send(await self.handle(frame)) }
                 }
             }
             group.cancelAll()

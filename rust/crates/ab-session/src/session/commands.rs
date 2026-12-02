@@ -203,10 +203,10 @@ impl Hub {
             "Dispatch" => self.dispatch(scope, frame),
             "Resolve" => self.resolve(scope, frame),
             "Query" => self.query(frame),
-            "QueryCancel" => self.send_link(&Link::QueryCancel(QueryCancel {
+            "QueryCancel" => self.forward_link(&Link::QueryCancel(QueryCancel {
                 id: frame.id.clone(),
             })),
-            "BlobRead" => self.send_link(&Link::BlobRead(BlobRead::from_ipc(frame))),
+            "BlobRead" => self.forward_link(&Link::BlobRead(BlobRead::from_ipc(frame))),
             _ => Err(Error::Invalid),
         }
     }
@@ -706,15 +706,11 @@ impl Hub {
             );
         }
         drop(core);
-        self.send_link(&Link::Query(Query::from_ipc(frame)))
+        self.forward_link(&Link::Query(Query::from_ipc(frame)))
     }
 
-    pub(super) fn finish_query(&self, id: &str) -> Result<(), Error> {
-        if self.core()?.commands.queries.remove(id) {
-            Ok(())
-        } else {
-            Err(Error::Invalid)
-        }
+    pub(super) fn finish_query(&self, id: &str) -> Result<bool, Error> {
+        Ok(self.core()?.commands.queries.remove(id))
     }
 
     pub(super) fn prepared(&self, prepared: Prepared) -> Result<(), Error> {

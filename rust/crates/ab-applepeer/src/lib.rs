@@ -54,18 +54,21 @@ impl Default for Commands {
         }
     }
 }
-async fn send(writer: &Mutex<OwnedWriteHalf>, frame: &IpcFrame) -> Result<(), Error> {
+const SEND_WAIT: Duration = Duration::from_secs(10);
+const WRITE_LIMIT: Duration = Duration::from_secs(60);
+async fn send(writer: &Arc<Mutex<OwnedWriteHalf>>, frame: &IpcFrame) -> Result<(), Error> {
     let bytes = frame.encode().map_err(|_| Code::Invalid)?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        writer
-            .lock()
-            .await
-            .write_all(&bytes)
-            .await
-            .map_err(|_| Error::from(Code::Unavailable))
-    })
-    .await
-    .map_err(|_| Code::Unavailable)?
+    let writer = Arc::clone(writer);
+    let write = tokio::spawn(async move {
+        tokio::time::timeout(WRITE_LIMIT, async move {
+            writer.lock().await.write_all(&bytes).await
+        })
+        .await
+    });
+    match tokio::time::timeout(SEND_WAIT, write).await {
+        Ok(Ok(Ok(Ok(())))) => Ok(()),
+        _ => Err(Code::Unavailable.into()),
+    }
 }
 impl Commands {
     pub async fn restart(&self) -> Result<u64, Error> {
@@ -200,23 +203,16 @@ impl Drop for Pending {
             waiting.remove(&id);
             let writer = s.writer.clone();
             drop(s);
-            if query
-                && let Some(writer) = writer
-                && tokio::time::timeout(
-                    Duration::from_millis(50),
-                    send(
-                        &writer,
-                        &IpcFrame {
-                            t: "QueryCancel".into(),
-                            id,
-                            ..IpcFrame::default()
-                        },
-                    ),
+            if query && let Some(writer) = writer {
+                let _ = send(
+                    &writer,
+                    &IpcFrame {
+                        t: "QueryCancel".into(),
+                        id,
+                        ..IpcFrame::default()
+                    },
                 )
-                .await
-                .is_err()
-            {
-                commands.detach(fence).await;
+                .await;
             }
         });
     }

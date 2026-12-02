@@ -48,7 +48,7 @@ impl LocalGateway {
             return Err(Code::Invalid.into());
         }
         if query.deadline_ms == 0 {
-            query.deadline_ms = 1000;
+            query.deadline_ms = crate::default_query_deadline_ms(&query.op);
         }
         if query.op == "location.current"
             && !args.as_object().is_some_and(serde_json::Map::is_empty)

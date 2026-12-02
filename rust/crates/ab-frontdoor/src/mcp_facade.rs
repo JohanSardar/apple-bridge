@@ -757,12 +757,6 @@ impl Call<'_> {
         let started = std::time::Instant::now();
         let mut body = if operation.kind == OperationKind::Query {
             let mut body = json!({"args": arguments.clone()});
-            match operation.name.as_str() {
-                "photos.places" => body["deadline_ms"] = json!(45_000),
-                "photos.preview" => body["deadline_ms"] = json!(20_000),
-                "photos.search" | "photos.get" => body["deadline_ms"] = json!(10_000),
-                _ => {}
-            }
             if input.get("request_id").is_some_and(|id| !id.is_null()) {
                 let id = self.command_id(&request_id(input)?).await?;
                 body["id"] = json!(if id.starts_with("qry_") {

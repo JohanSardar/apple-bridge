@@ -416,6 +416,25 @@ pub struct Command {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub wait_ms: u64,
 }
+pub(crate) fn default_query_deadline_ms(operation: &str) -> u64 {
+    match operation {
+        "audio.transcribe" | "files.read" => 60_000,
+        "photos.places" | "photos.contact_sheet" => 45_000,
+        "vision.ocr" | "pdf.text" | "pdf.search" | "speech.synthesize" | "files.search"
+        | "photos.fetch" => 30_000,
+        "photos.preview" => 20_000,
+        "helper.version" => 5_000,
+        "mail.body" => 15_000,
+        operation
+            if ["photos.", "maps.", "location."]
+                .iter()
+                .any(|prefix| operation.starts_with(prefix)) =>
+        {
+            15_000
+        }
+        _ => 10_000,
+    }
+}
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_zero(value: &u64) -> bool {
     *value == 0
@@ -879,7 +898,7 @@ impl Service {
             return Err(Code::Invalid.into());
         }
         if query.deadline_ms == 0 {
-            query.deadline_ms = 1000;
+            query.deadline_ms = default_query_deadline_ms(&query.op);
         }
         if !target.transport.connected() {
             return Err(Code::Unavailable.into());

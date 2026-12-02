@@ -13,7 +13,7 @@ use std::{
     net::Shutdown,
     os::unix::{fs::MetadataExt, net::UnixStream},
     path::Path,
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard, mpsc},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -133,6 +133,7 @@ struct Hub {
     changed: Condvar,
     gateway: Mutex<UnixStream>,
     link: Mutex<UnixStream>,
+    outbox: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     #[cfg(feature = "lab")]
     sequence: std::sync::atomic::AtomicU64,
     epoch: u128,
@@ -169,9 +170,54 @@ impl Hub {
         Ok(())
     }
 
+    fn forward_link(&self, frame: &Link) -> Result<(), Error> {
+        let bytes = frame.encode().map_err(|_| Error::Invalid)?;
+        self.outbox
+            .lock()
+            .map_err(|_| Error::WorkerPanicked)?
+            .as_ref()
+            .ok_or(Error::Invalid)?
+            .send(bytes)
+            .map_err(|_| Error::Invalid)
+    }
+
+    fn drain_outbox(&self, frames: &mpsc::Receiver<Vec<u8>>) {
+        while let Ok(bytes) = frames.recv() {
+            let written = self
+                .link
+                .lock()
+                .map_err(|_| Error::WorkerPanicked)
+                .and_then(|mut link| Ok(link.write_all(&bytes)?));
+            if written.is_err() {
+                self.close();
+                return;
+            }
+        }
+    }
+
+    fn deliver_query(&self, id: &str, reply: &IpcFrame) -> Result<(), Error> {
+        if !self.finish_query(id)? {
+            eprintln!("ab-session: ignored a reply for a query that is no longer pending");
+            return Ok(());
+        }
+        match reply.encode() {
+            Ok(bytes) => self.write_gateway(&bytes),
+            Err(_) => self.send_gateway(
+                &native::QueryError {
+                    id: id.into(),
+                    code: "too_large".into(),
+                }
+                .into_ipc(),
+            ),
+        }
+    }
+
     fn close(&self) {
         if let Ok(mut core) = self.core.lock() {
             core.closed = true;
+        }
+        if let Ok(mut outbox) = self.outbox.lock() {
+            outbox.take();
         }
         self.changed.notify_all();
         if let Ok(stream) = self.gateway.lock() {
@@ -508,6 +554,7 @@ pub fn serve_attached(
     );
     let commands = commands::Commands::open(home, fence, &options.rust_commands)?;
     let unresolved = commands.unresolved();
+    let (outbox, outgoing) = mpsc::channel();
     let hub = Hub {
         core: Mutex::new(Core {
             flights,
@@ -519,6 +566,7 @@ pub fn serve_attached(
         changed: Condvar::new(),
         gateway: Mutex::new(gateway),
         link: Mutex::new(link),
+        outbox: Mutex::new(Some(outbox)),
         clock,
         capture,
         fence,
@@ -535,6 +583,10 @@ pub fn serve_attached(
         hub.send_gateway(&frame)?;
     }
     thread::scope(|scope| {
+        let writer = {
+            let hub = &hub;
+            scope.spawn(move || hub.drain_outbox(&outgoing))
+        };
         let upstream = scope.spawn(|| -> Result<(), Error> {
             let result = (|| loop {
                 let frame = match read_ipc(&mut gateway_read) {
@@ -603,12 +655,12 @@ pub fn serve_attached(
                         }
                     }
                     Link::QueryResult(result) => {
-                        hub.finish_query(&result.id)?;
-                        hub.send_gateway(&result.into_ipc())?;
+                        let id = result.id.clone();
+                        hub.deliver_query(&id, &result.into_ipc())?;
                     }
                     Link::QueryError(failure) => {
-                        hub.finish_query(&failure.id)?;
-                        hub.send_gateway(&failure.into_ipc())?;
+                        let id = failure.id.clone();
+                        hub.deliver_query(&id, &failure.into_ipc())?;
                     }
                     Link::PrimitiveResult(answer) => {
                         let value = serde_json::from_str(answer.result.get())?;
@@ -628,6 +680,7 @@ pub fn serve_attached(
         let upstream = upstream.join().map_err(|_| Error::WorkerPanicked)?;
         let producer = producer.join().map_err(|_| Error::WorkerPanicked)?;
         watcher.join().map_err(|_| Error::WorkerPanicked)?;
+        writer.join().map_err(|_| Error::WorkerPanicked)?;
         result.and(upstream).and(producer)
     })
 }

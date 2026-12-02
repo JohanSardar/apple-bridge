@@ -22,12 +22,15 @@ public final class NativeSessionLink: @unchecked Sendable {
     }
 
     public func receive() async throws -> JSON {
-        let wire = self.wire
-        return try await Task.detached { try wire.receive() }.value
+        try await wire.receiveOffPool()
     }
 
     public func send(_ frame: JSON) throws {
         try wire.send(frame)
+    }
+
+    public func sendQueryResult(_ frame: JSON) throws {
+        try wire.send(frame, limit: NativeWire.maximumQueryResultFrame)
     }
 
     public func close() {
