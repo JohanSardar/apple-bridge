@@ -4,6 +4,20 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-02
+
+### Fixed
+
+- The agent approval panel and macOS permission prompts open in front of other windows and stay open while the agent waits. Repeated requests from one agent share a single entry, and up to eight local requests can wait at once.
+- Failed reads name their cause, such as a missing macOS permission, a document over 8 MiB or a transfer offset past the end, instead of `query failed` or a false report that the Helper is unreachable.
+- Cancelling a query under load no longer drops the Helper connection. Each operation has its own time limit of 10 to 60 seconds, and a result too large for one frame returns `too_large`.
+- Photo and video downloads fetch from iCloud by default. Sixteen transfers can run together, a failed transfer frees its slot immediately, and a full queue returns `capacity`.
+- Query rate limits return `429` with `Retry-After` instead of `507`, and reads of an open transfer have their own, larger budget.
+
+### Security
+
+- Updated cookie to 0.18.3 and url to 2.5.9 for RUSTSEC-2026-0594 and RUSTSEC-2026-0592, and replaced the yanked pin-project-lite 0.2.17.
+
 ## [0.1.14] - 2026-11-20
 
 ### Changed
