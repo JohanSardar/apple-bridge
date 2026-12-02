@@ -20,7 +20,7 @@ final class PackagedApp: NSObject, NSApplicationDelegate {
 
     nonisolated static func connectorCommand(_ arguments: [String], labExecutable: String?) -> Data? {
         guard let path = try? TrustedChild.bridge(labExecutable: labExecutable) else { return nil }
-        return TrustedChild.capture(path, identifier: TrustedChild.bridgeName, arguments: ["connector"] + arguments)
+        return TrustedChild.capture(path, identifier: TrustedChild.bridgeName, arguments: ["connectors"] + arguments)
     }
 
     func watchConnectors() {
@@ -32,7 +32,7 @@ final class PackagedApp: NSObject, NSApplicationDelegate {
             var failures = 0
             var idle = 0
             while !Task.isCancelled {
-                let data = await Task.detached { Self.connectorCommand(["pending"] + options, labExecutable: executable) }.value
+                let data = await Task.detached { Self.connectorCommand(["list", "--json"] + options, labExecutable: executable) }.value
                 failures = data == nil ? failures + 1 : 0
                 guard let self else { return }
                 if failures >= (self.approvals.request == nil ? 3 : 60) { NSApplication.shared.terminate(nil); return }
@@ -40,7 +40,7 @@ final class PackagedApp: NSObject, NSApplicationDelegate {
                     try? await Task.sleep(for: .seconds(1))
                     continue
                 }
-                let requests = data.flatMap { try? JSONDecoder().decode([ConnectorRequest].self, from: $0) } ?? []
+                let requests = data.flatMap { try? JSONDecoder().decode(ConnectorList.self, from: $0) }?.connectors ?? []
                 idle = requests.isEmpty && self.approvals.request == nil ? idle + 1 : 0
                 if idle >= 30 { NSApplication.shared.terminate(nil); return }
                 if let shown = self.approvals.request, let fresh = requests.first(where: { $0.id == shown.id }), fresh != shown {

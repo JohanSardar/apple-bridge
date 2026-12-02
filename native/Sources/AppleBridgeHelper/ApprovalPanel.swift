@@ -1,6 +1,10 @@
 import AppKit
 import SwiftUI
 
+struct ConnectorList: Decodable, Sendable {
+    let connectors: [ConnectorRequest]
+}
+
 struct ConnectorRequest: Decodable, Sendable, Equatable {
     let id: String
     let code: String
