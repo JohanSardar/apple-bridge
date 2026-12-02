@@ -120,7 +120,12 @@ public enum PhotosChecks {
         try require(response["digest"].string == "ec5223559dc61ecef215c97e5b6c1a0fad4cab8530aed3de1608c6cd47892ef9")
         try require(Data(base64Encoded: response["bytes"].string) == Data(repeating: 127, count: 5))
         try require(response["eof"] == .bool(true))
-        try rejects(try download.read(id: "synthetic", offset: (128 << 20) + 1, length: 1))
+        do {
+            _ = try download.read(id: "synthetic", offset: (128 << 20) + 1, length: 1)
+            throw SourceFailure.corrupt
+        } catch let fault as SourceFault {
+            try require(fault.failure == .invalid && fault.reason == "offset_past_end")
+        }
         let middle = try download.read(id: "synthetic", offset: (64 << 20) - 2, length: 4)
         try require(Data(base64Encoded: middle["bytes"].string) == Data([63, 63, 64, 64]))
         try require(middle["eof"] == .bool(false))

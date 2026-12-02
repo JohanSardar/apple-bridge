@@ -815,6 +815,32 @@ async fn an_owned_query_blob_is_the_way_to_read_a_files_result() {
     assert_eq!(error.code, Code::Forbidden);
 }
 
+#[tokio::test]
+async fn an_oversized_pdf_blob_reports_the_document_limit() {
+    let f = fixture();
+    let bytes = vec![b'x'; (8 << 20) + 1];
+    let (digest, _) = f.blobs.lock().await.stage(&bytes).expect("stage");
+    f.store
+        .state
+        .with(|s| {
+            s.save_query_blobs(
+                "agent:reader",
+                "qry_files",
+                "files:read",
+                &json!([{"digest": digest.as_str(), "size": bytes.len()}]),
+            )
+        })
+        .expect("grant");
+    let p = principal("agent:reader", "agent", "read", &["pdf:read", "files:read"]);
+    let args = json!({"blob": {"query_id": "qry_files", "digest": digest.as_str()}});
+    let error = f
+        .gateway
+        .query(&p, query("pdf.text", &args))
+        .await
+        .expect_err("oversized PDF");
+    assert!(error.message.contains("8 MiB"), "{error:?}");
+}
+
 const ANNOTATION: &str =
     r#"[{"page":1,"type":"note","text":"synthetic","x":0,"y":0,"width":20,"height":20}]"#;
 

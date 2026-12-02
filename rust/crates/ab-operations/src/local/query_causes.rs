@@ -234,6 +234,11 @@ const FIXED_CAUSES: &[(&str, &str, bool)] = &[
         "Apple Maps found no route between these places for this mode of travel. Try another mode or nearby places.",
         false,
     ),
+    (
+        "offset_past_end",
+        "offset is past the end of this transfer. Use an offset at or below the size the transfer returned.",
+        false,
+    ),
 ];
 
 fn from_reason(operation: &str, slug: &str, rest: &str) -> Option<(String, bool)> {

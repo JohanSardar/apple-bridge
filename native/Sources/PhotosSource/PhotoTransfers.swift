@@ -52,6 +52,8 @@ actor PhotoTransfers {
             }
             do {
                 return try job.read(id: id, offset: offset, length: length)
+            } catch let fault as SourceFault where fault.failure == .invalid {
+                throw fault
             } catch SourceFailure.invalid {
                 throw SourceFailure.invalid
             } catch {
@@ -280,7 +282,7 @@ final class PhotoDownload: @unchecked Sendable {
         guard let digest else {
             return .object(["transfer_id": .string(id), "state": .string("downloading"), "received_bytes": .number(Double(size)), "progress": .number(progress)])
         }
-        guard offset <= size else { throw SourceFailure.invalid }
+        guard offset <= size else { throw SourceFault(.invalid, "offset_past_end") }
         guard let reader = file else { throw SourceFault(.unavailable, "temporary_storage") }
         try reader.seek(toOffset: UInt64(offset))
         let bytes = try reader.read(upToCount: min(length, 64 << 10, size - offset)) ?? Data()
