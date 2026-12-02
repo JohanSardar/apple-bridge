@@ -709,8 +709,12 @@ impl Hub {
         self.forward_link(&Link::Query(Query::from_ipc(frame)))
     }
 
-    pub(super) fn finish_query(&self, id: &str) -> Result<bool, Error> {
-        Ok(self.core()?.commands.queries.remove(id))
+    pub(super) fn finish_query(&self, id: &str) -> Result<(), Error> {
+        if self.core()?.commands.queries.remove(id) {
+            Ok(())
+        } else {
+            Err(Error::Invalid)
+        }
     }
 
     pub(super) fn prepared(&self, prepared: Prepared) -> Result<(), Error> {

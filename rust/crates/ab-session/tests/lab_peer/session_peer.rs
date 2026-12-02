@@ -864,6 +864,29 @@ fn queries_and_blob_reads_travel_as_native_frames() {
 }
 
 #[test]
+fn a_reply_for_an_id_that_was_never_queried_is_invalid() {
+    let mut world = start(4_194_304, &json!({}));
+    native::write_frame(
+        &mut world.link,
+        &Frame::QueryResult(native::QueryResult {
+            id: "qry_never_sent".into(),
+            result_json: raw(&json!({})),
+            blobs: Vec::new(),
+        }),
+    )
+    .expect("send unsolicited reply");
+    world
+        .link
+        .shutdown(std::net::Shutdown::Write)
+        .expect("close native writes");
+    let result = world.session.join().expect("session panicked");
+    assert!(
+        matches!(result, Err(Error::Invalid)),
+        "session accepted unsolicited result: {result:?}"
+    );
+}
+
+#[test]
 fn a_gateway_close_ends_the_session_cleanly() {
     let mut world = start(4_194_304, &json!({}));
     ipc_send(&mut world.gateway, &frame("Close"));

@@ -196,10 +196,7 @@ impl Hub {
     }
 
     fn deliver_query(&self, id: &str, reply: &IpcFrame) -> Result<(), Error> {
-        if !self.finish_query(id)? {
-            eprintln!("ab-session: ignored a reply for a query that is no longer pending");
-            return Ok(());
-        }
+        self.finish_query(id)?;
         match reply.encode() {
             Ok(bytes) => self.write_gateway(&bytes),
             Err(_) => self.send_gateway(
