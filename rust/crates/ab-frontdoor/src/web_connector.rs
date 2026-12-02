@@ -115,12 +115,19 @@ pub const AGENT_SERVICES: [&str; 11] = [
     "location",
     "maps",
 ];
+const ASK_LIFETIME: Duration = Duration::from_mins(5);
+const ASK_ABANDONED: Duration = Duration::from_secs(20);
+const ASK_COLLECTION: Duration = Duration::from_secs(30);
+const ASKS_WAITING: usize = 8;
 #[derive(Debug)]
 struct AgentAsk {
     summary: Summary,
     secret: String,
     expires: Instant,
+    seen: Instant,
     outcome: Option<bool>,
+    token: Option<String>,
+    collected: bool,
 }
 #[derive(Debug, Serialize)]
 pub struct AgentTicket {
@@ -279,13 +286,39 @@ impl Connectors {
             return Err(Error::Unavailable);
         }
         let mut asks = self.asks.lock().map_err(|_| Error::Unavailable)?;
-        asks.retain(|_, a| a.expires > Instant::now());
-        if asks.values().filter(|a| a.outcome.is_none()).count() >= 4 {
-            return Err(Error::Unavailable);
+        let now = Instant::now();
+        asks.retain(|_, a| a.expires > now);
+        let repeated = asks.values_mut().find(|a| {
+            source == "this_mac"
+                && a.outcome.is_none()
+                && a.summary.source == source
+                && a.summary.client_name == name
+                && a.summary.resource == resource
+        });
+        if let Some(ask) = repeated {
+            ask.seen = now;
+            ask.expires = now + ASK_LIFETIME;
+            let ticket = AgentTicket {
+                id: ask.summary.id.clone(),
+                secret: ask.secret.clone(),
+                expires_at: ask.summary.expires_at.clone(),
+            };
+            drop(asks);
+            self.announce();
+            return Ok(ticket);
+        }
+        if asks.values().filter(|a| a.outcome.is_none()).count() >= ASKS_WAITING {
+            let abandoned = asks
+                .iter()
+                .filter(|(_, a)| a.outcome.is_none() && now.duration_since(a.seen) >= ASK_ABANDONED)
+                .min_by_key(|(_, a)| a.seen)
+                .map(|(id, _)| id.clone())
+                .ok_or(Error::Unavailable)?;
+            asks.remove(&abandoned);
         }
         let scopes = agent_scopes();
-        let now = jiff::Timestamp::now();
-        let expires_at = jiff::Timestamp::new(now.as_second() + 300, now.subsec_nanosecond())
+        let clock = jiff::Timestamp::now();
+        let expires_at = jiff::Timestamp::new(clock.as_second() + 300, clock.subsec_nanosecond())
             .map_err(|_| Error::Unavailable)?
             .to_string();
         let id = format!("agent:{}", oauth::token(32));
@@ -310,19 +343,25 @@ impl Connectors {
                     expires_at: expires_at.clone(),
                 },
                 secret: secret.clone(),
-                expires: Instant::now() + Duration::from_mins(5),
+                expires: now + ASK_LIFETIME,
+                seen: now,
                 outcome: None,
+                token: None,
+                collected: false,
             },
         );
         drop(asks);
-        if let Some(waiting) = self.waiting.get() {
-            waiting();
-        }
+        self.announce();
         Ok(AgentTicket {
             id,
             secret,
             expires_at,
         })
+    }
+    fn announce(&self) {
+        if let Some(waiting) = self.waiting.get() {
+            waiting();
+        }
     }
     pub fn agent_answer(&self, id: &str, secret: &str) -> Result<AgentAnswer, Error> {
         self.agent_answer_at(id, secret, None)
@@ -334,9 +373,10 @@ impl Connectors {
         expected_resource: Option<&str>,
     ) -> Result<AgentAnswer, Error> {
         let mut asks = self.asks.lock().map_err(|_| Error::Unavailable)?;
-        asks.retain(|_, a| a.expires > Instant::now());
+        let now = Instant::now();
+        asks.retain(|_, a| a.expires > now);
         let ask = asks
-            .get(id)
+            .get_mut(id)
             .filter(|a| {
                 !secret.is_empty()
                     && a.secret.len() == secret.len()
@@ -354,23 +394,35 @@ impl Connectors {
             return Err(Error::Invalid);
         }
         let answer = match ask.outcome {
-            None => AgentAnswer {
-                state: "waiting",
-                token: None,
-                mcp: None,
-                header: None,
-            },
+            None => {
+                ask.seen = now;
+                ask.expires = now + ASK_LIFETIME;
+                drop(asks);
+                self.announce();
+                return Ok(AgentAnswer {
+                    state: "waiting",
+                    token: None,
+                    mcp: None,
+                    header: None,
+                });
+            }
             Some(true) => {
-                let expires = jiff::Timestamp::now()
-                    .checked_add(jiff::SignedDuration::from_hours(24 * 365))
-                    .ok();
-                let (_, token) = self.authority.create_agent_for_resource(
-                    &ask.summary.client_name,
-                    ab_trust::AgentLevel::DEFAULT,
-                    ask.summary.scopes.clone(),
-                    expires,
-                    ask.summary.resource.as_deref(),
-                )?;
+                let token = if let Some(token) = &ask.token {
+                    token.clone()
+                } else {
+                    let expires = jiff::Timestamp::now()
+                        .checked_add(jiff::SignedDuration::from_hours(24 * 365))
+                        .ok();
+                    let (_, token) = self.authority.create_agent_for_resource(
+                        &ask.summary.client_name,
+                        ab_trust::AgentLevel::DEFAULT,
+                        ask.summary.scopes.clone(),
+                        expires,
+                        ask.summary.resource.as_deref(),
+                    )?;
+                    ask.token = Some(token.clone());
+                    token
+                };
                 AgentAnswer {
                     state: "allowed",
                     mcp: ask.summary.resource.clone(),
@@ -389,8 +441,9 @@ impl Connectors {
                 header: None,
             },
         };
-        if answer.state != "waiting" {
-            asks.remove(id);
+        if !ask.collected {
+            ask.collected = true;
+            ask.expires = now + ASK_COLLECTION;
         }
         Ok(answer)
     }

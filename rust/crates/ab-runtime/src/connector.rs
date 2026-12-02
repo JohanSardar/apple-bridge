@@ -216,10 +216,18 @@ pub fn approval_window(
         return None;
     }
     let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let launched = std::sync::Mutex::new(None::<std::time::Instant>);
     Some(Arc::new(move || {
-        if open.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        let Ok(mut last) = launched.lock() else {
+            return;
+        };
+        if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(3))
+            || open.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
             return;
         }
+        *last = Some(std::time::Instant::now());
+        drop(last);
         let bridge = std::env::current_exe().unwrap_or_default();
         let (helper_app, home, open) = (helper_app.clone(), home.clone(), open.clone());
         std::thread::spawn(move || {

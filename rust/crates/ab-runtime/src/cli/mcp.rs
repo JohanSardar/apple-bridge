@@ -17,9 +17,9 @@ const POLL: Duration = Duration::from_millis(400);
 const FORWARD_LIMIT: Duration = Duration::from_mins(10);
 const NOT_RUNNING: &str =
     "Apple Bridge isn't running on this Mac. Run `bridge up` in a terminal, then try again.";
-const WAITING: &str = "Apple Bridge is waiting for you to click Allow on your Mac. Click Allow in the Apple Bridge panel, then try again.";
+const WAITING: &str = "Apple Bridge is showing an Allow panel at the top of the owner's screen. Ask them to click Allow there, then call this tool again. Approval needs no Terminal or typed command.";
 const DENIED: &str = "You chose Don't Allow on the Mac, so this agent can't use Apple Bridge. Restart the agent to ask again.";
-const NO_PANEL: &str = "Apple Bridge couldn't show its Allow panel on this Mac. Run `bridge connectors list` in a terminal to allow this agent.";
+const NO_PANEL: &str = "Apple Bridge couldn't show its Allow panel on this Mac yet. Call this tool again in a moment to show it. Only if it keeps failing, the owner can run `bridge connectors list` in a terminal.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Access {

@@ -12,7 +12,11 @@ final class PackagedApp: NSObject, NSApplicationDelegate {
     var connectorLabExecutable: String?
     var connectorTask: Task<Void, Never>?
     let approvals = ApprovalModel()
-    let approvalPanel = FloatingPanel(size: NSSize(width: 260, height: 240))
+    let approvalPanel: FloatingPanel = {
+        let panel = FloatingPanel(size: NSSize(width: 260, height: 240))
+        panel.level = .statusBar
+        return panel
+    }()
 
     nonisolated static func connectorCommand(_ arguments: [String], labExecutable: String?) -> Data? {
         guard let path = try? TrustedChild.bridge(labExecutable: labExecutable) else { return nil }
@@ -30,8 +34,12 @@ final class PackagedApp: NSObject, NSApplicationDelegate {
             while !Task.isCancelled {
                 let data = await Task.detached { Self.connectorCommand(["pending"] + options, labExecutable: executable) }.value
                 failures = data == nil ? failures + 1 : 0
-                if failures >= 3 { NSApplication.shared.terminate(nil); return }
                 guard let self else { return }
+                if failures >= (self.approvals.request == nil ? 3 : 60) { NSApplication.shared.terminate(nil); return }
+                if data == nil {
+                    try? await Task.sleep(for: .seconds(1))
+                    continue
+                }
                 let requests = data.flatMap { try? JSONDecoder().decode([ConnectorRequest].self, from: $0) } ?? []
                 idle = requests.isEmpty && self.approvals.request == nil ? idle + 1 : 0
                 if idle >= 30 { NSApplication.shared.terminate(nil); return }
@@ -44,6 +52,8 @@ final class PackagedApp: NSObject, NSApplicationDelegate {
                 if self.approvals.request == nil, let next = requests.first {
                     self.approvals.request = next
                     self.present()
+                } else if self.approvals.request != nil {
+                    self.approvalPanel.orderFrontRegardless()
                 }
                 try? await Task.sleep(for: .seconds(1))
             }
@@ -51,7 +61,8 @@ final class PackagedApp: NSObject, NSApplicationDelegate {
     }
 
     func present() {
-        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let pointer = NSEvent.mouseLocation
+        let screen = (NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) } ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         if let fitting = approvalPanel.contentView?.fittingSize { approvalPanel.setContentSize(fitting) }
         let size = approvalPanel.frame.size
         approvalPanel.setFrameOrigin(NSPoint(x: screen.midX - size.width / 2, y: screen.maxY - size.height - screen.height * 0.16))
