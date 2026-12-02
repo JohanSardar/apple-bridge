@@ -62,6 +62,7 @@ fn violation_error(violation: &Violation) -> Error {
         message: violation.to_string(),
         current: serde_json::value::to_raw_value(violation).ok(),
         retryable: violation.retryable,
+        retry_after_ms: None,
     }
 }
 pub fn action(

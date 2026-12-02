@@ -4,6 +4,8 @@ import CryptoKit
 import SourceSupport
 
 actor PhotoTransfers {
+    static let slots = 16
+    static let retainedFailures = 64
     private let directory: URL
     private var initialized = false
     private var jobs: [String: PhotoDownload] = [:]
@@ -70,7 +72,8 @@ actor PhotoTransfers {
             guard started.digest == digest else { throw SourceFailure.invalid }
             return .object(["transfer_id": .string(started.id), "state": .string("downloading"), "idle_expiry_s": .number(120), "max_lifetime_s": .number(86400)])
         }
-        guard jobs.count < 4 else { throw SourceFault(.capacity, "transfer_capacity") }
+        settleFailures()
+        guard jobs.values.filter({ !$0.isFailed }).count < Self.slots else { throw SourceFault(.capacity, "transfer_capacity") }
         let photo: PHAsset
         do { photo = try asset(string(args, "asset_id")) } catch SourceFailure.invalid { throw SourceFault(.invalid, "asset_not_found") }
         let display = args["rendition"] == .null ? false : try string(args, "rendition", maximum: 16) == "display"
@@ -139,6 +142,13 @@ actor PhotoTransfers {
         starts = starts.filter { $0.value.id != id }
     }
 
+    private func settleFailures() {
+        let failed = lifetimes.filter { jobs[$0.key]?.isFailed == true }.sorted { $0.value.touched < $1.value.touched }
+        for (id, _) in failed.dropLast(Self.retainedFailures) {
+            remove(id)
+        }
+    }
+
     private func expire() {
         let now = ContinuousClock().now
         for (id, lifetime) in lifetimes where lifetime.expired(at: now) {
@@ -191,6 +201,12 @@ final class PhotoDownload: @unchecked Sendable {
     }
 
     deinit { cancel() }
+
+    var isFailed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return failed
+    }
 
     func start(_ resource: PHAssetResource, network: Bool) {
         let options = PHAssetResourceRequestOptions()

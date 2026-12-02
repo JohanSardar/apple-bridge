@@ -188,9 +188,17 @@ async fn rate_limit_is_retryable_json_with_retry_after() {
         .await
         .unwrap();
     assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+    let error = error(response, StatusCode::TOO_MANY_REQUESTS).await;
+    let wait = error["retry_after_ms"].as_u64().unwrap();
+    assert!((1..=1000).contains(&wait), "{error}");
     assert_eq!(
-        error(response, StatusCode::TOO_MANY_REQUESTS).await,
-        json!({"code": "rate_limited", "message": "rate limited", "retryable": true})
+        error,
+        json!({
+            "code": "rate_limited",
+            "message": format!("too many requests; retry after {wait} ms"),
+            "retryable": true,
+            "retry_after_ms": wait,
+        })
     );
 }
 

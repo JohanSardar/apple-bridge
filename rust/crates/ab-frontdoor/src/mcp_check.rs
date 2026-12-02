@@ -16,6 +16,7 @@ pub(crate) struct Details {
     pub example: Option<Value>,
     pub hint: Option<String>,
     pub retryable: bool,
+    pub retry_after_ms: Option<u64>,
     pub current: Option<Value>,
     pub candidates: Option<Value>,
 }
@@ -87,6 +88,7 @@ impl Problem {
             ("hint", self.hint.clone().map(Value::String)),
             ("current", self.current.clone()),
             ("candidates", self.candidates.clone()),
+            ("retry_after_ms", self.retry_after_ms.map(Value::from)),
         ];
         for (key, value) in optional {
             if let Some(value) = value {
@@ -416,6 +418,7 @@ pub(crate) fn from_error(
         .unwrap_or_else(|| "failed".into());
     let mut problem = Problem::new(&code, error.message.clone());
     problem.retryable = error.retryable;
+    problem.retry_after_ms = error.retry_after_ms;
     if let Some(operation) = operation {
         problem = problem.operation(&operation.name);
     }
@@ -477,6 +480,14 @@ pub(crate) fn from_error(
         Code::Capacity => problem
             .problem("the Mac is busy or out of space for this request")
             .hint("Wait a little and retry."),
+        Code::RateLimited => {
+            let wait = error.retry_after_ms.unwrap_or(1000);
+            problem
+                .problem("this agent sent too many requests in the last second")
+                .hint(format!(
+                    "Wait {wait} ms (retry_after_ms), then retry the same call. Reading an open photos.download transfer is not limited."
+                ))
+        }
         Code::Reset => problem
             .problem("the paging cursor is no longer valid")
             .hint("Start again from the first page."),

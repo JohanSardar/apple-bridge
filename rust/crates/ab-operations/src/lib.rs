@@ -41,6 +41,7 @@ pub enum Code {
     Conflict,
     Reset,
     Capacity,
+    RateLimited,
     Corrupt,
     Deadline,
     Expired,
@@ -62,6 +63,7 @@ impl Serialize for Code {
             Self::Conflict => "conflict",
             Self::Reset => "reset",
             Self::Capacity => "capacity",
+            Self::RateLimited => "rate_limited",
             Self::Corrupt => "corrupt",
             Self::Deadline => "deadline",
             Self::Expired => "expired",
@@ -86,6 +88,7 @@ impl<'de> Deserialize<'de> for Code {
             "conflict" => Self::Conflict,
             "reset" => Self::Reset,
             "capacity" => Self::Capacity,
+            "rate_limited" => Self::RateLimited,
             "corrupt" => Self::Corrupt,
             "deadline" => Self::Deadline,
             "expired" => Self::Expired,
@@ -109,6 +112,8 @@ pub struct Error {
     pub current: Option<Box<RawValue>>,
     #[serde(default)]
     pub retryable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
 }
 #[derive(Debug, Serialize)]
 pub struct Problem<'a> {
@@ -121,6 +126,7 @@ impl Error {
             message: format!("missing required scope {scope}"),
             retryable: false,
             current: None,
+            retry_after_ms: None,
         }
     }
     #[must_use]
@@ -144,18 +150,20 @@ impl From<Code> for Error {
             Code::Conflict => "state conflict",
             Code::Reset => "history must be reset",
             Code::Capacity => "capacity exceeded",
+            Code::RateLimited => "too many requests",
             Code::Corrupt => "invalid integrity evidence",
             Code::Deadline => "query deadline exceeded",
             Code::Expired => "credential expired",
             Code::Indeterminate => "effect cannot be established",
             Code::Other(_) => "operation failed",
         };
-        let retryable = matches!(code, Code::Capacity | Code::Unavailable);
+        let retryable = matches!(code, Code::Capacity | Code::Unavailable | Code::RateLimited);
         Self {
             code,
             message: message.into(),
             retryable,
             current: None,
+            retry_after_ms: None,
         }
     }
 }
@@ -774,6 +782,7 @@ impl Service {
                         message: "forwarded command pages have a 1000-record window".into(),
                         current: None,
                         retryable: false,
+                        retry_after_ms: None,
                     })?;
                 let query = CommandQuery {
                     limit: u64::try_from(count).map_err(|_| Code::Invalid)?,

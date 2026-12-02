@@ -77,6 +77,17 @@ pub(crate) fn mutation(operation: &str) -> bool {
     )
 }
 
+pub(crate) fn continues_transfer(operation: &str, args: &Value) -> bool {
+    operation == "photos.release"
+        || operation == "photos.fetch" && args.get("transfer_id").is_some()
+}
+
+pub(crate) fn defaults_to_network(operation: &str, args: &Value) -> bool {
+    operation == "photos.fetch"
+        && args.get("asset_id").is_some()
+        && args.get("network_access").is_none()
+}
+
 pub(crate) fn validate(query: &NativeQuery, args: &Value) -> Result<(), Error> {
     if !query.op.starts_with("photos.") {
         return Ok(());

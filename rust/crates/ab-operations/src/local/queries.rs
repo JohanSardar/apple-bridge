@@ -3,6 +3,8 @@ use super::{
     descriptor_for, json, raw, valid_command_id,
 };
 
+const QUERIES_PER_SECOND: u32 = 100;
+
 impl LocalGateway {
     #[allow(clippy::too_many_lines)]
     pub async fn query(
@@ -20,19 +22,15 @@ impl LocalGateway {
         {
             return Err(Code::Forbidden.into());
         }
-        {
-            let mut rates = self.query_rates.lock().map_err(|_| Code::Unavailable)?;
-            rates.retain(|_, (at, _)| at.elapsed() <= Duration::from_secs(1));
-            let (_, count) = rates
-                .entry(principal.id.clone())
-                .or_insert((std::time::Instant::now(), 0));
-            *count += 1;
-            if *count > 100 {
-                return Err(Code::Capacity.into());
-            }
+        let mut args: Value = serde_json::from_str(query.args.get()).map_err(|_| Code::Invalid)?;
+        if !super::photos::continues_transfer(&query.op, &args) {
+            self.admit_query(&principal.id)?;
         }
-        let args: Value = serde_json::from_str(query.args.get()).map_err(|_| Code::Invalid)?;
         super::photos::validate(&query, &args)?;
+        if super::photos::defaults_to_network(&query.op, &args) {
+            args["network_access"] = Value::Bool(true);
+            query.args = raw(&args)?;
+        }
         if query.op == "helper.version" && !args.as_object().is_some_and(serde_json::Map::is_empty)
         {
             return Err(Code::Invalid.into());
@@ -91,6 +89,30 @@ impl LocalGateway {
             (result, _) => result,
         }
     }
+    fn admit_query(&self, principal: &str) -> Result<(), Error> {
+        const WINDOW: Duration = Duration::from_secs(1);
+        let mut rates = self.query_rates.lock().map_err(|_| Code::Unavailable)?;
+        rates.retain(|_, (at, _)| at.elapsed() < WINDOW);
+        let (started, count) = rates
+            .entry(principal.to_owned())
+            .or_insert((std::time::Instant::now(), 0));
+        if *count >= QUERIES_PER_SECOND {
+            let wait = WINDOW
+                .saturating_sub(started.elapsed())
+                .max(Duration::from_millis(1));
+            let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(1000);
+            return Err(Error {
+                message: format!(
+                    "more than {QUERIES_PER_SECOND} queries in one second; retry after {wait_ms} ms"
+                ),
+                retry_after_ms: Some(wait_ms),
+                ..Code::RateLimited.into()
+            });
+        }
+        *count += 1;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(super) async fn route_query(
         &self,
