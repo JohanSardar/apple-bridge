@@ -125,6 +125,7 @@ struct AgentAsk {
     secret: String,
     expires: Instant,
     seen: Instant,
+    identity: Option<String>,
     outcome: Option<bool>,
     token: Option<String>,
     collected: bool,
@@ -272,6 +273,7 @@ impl Connectors {
         name: &str,
         source: &str,
         resource: Option<String>,
+        identity: Option<&str>,
     ) -> Result<AgentTicket, Error> {
         let name = name.trim();
         if name.is_empty()
@@ -289,7 +291,8 @@ impl Connectors {
         let now = Instant::now();
         asks.retain(|_, a| a.expires > now);
         let repeated = asks.values_mut().find(|a| {
-            source == "this_mac"
+            identity.is_some()
+                && a.identity.as_deref() == identity
                 && a.outcome.is_none()
                 && a.summary.source == source
                 && a.summary.client_name == name
@@ -345,6 +348,7 @@ impl Connectors {
                 secret: secret.clone(),
                 expires: now + ASK_LIFETIME,
                 seen: now,
+                identity: identity.map(str::to_owned),
                 outcome: None,
                 token: None,
                 collected: false,
@@ -650,7 +654,7 @@ mod tests {
         queue.on_waiting(Arc::new(|| {}));
         for _ in 0..64 {
             let ticket = queue
-                .ask_for_agent("Claude Code in T3 Code", "this_mac", None)
+                .ask_for_agent("Claude Code in T3 Code", "this_mac", None, None)
                 .expect("ask");
             let pending = queue.pending().expect("pending");
             let code = &pending
@@ -677,6 +681,7 @@ mod tests {
                 "Grok Bot",
                 "tailnet",
                 Some("https://mac.example.ts.net:8443/mcp".into()),
+                None,
             )
             .expect("ask");
         queue.decide(&ticket.id, "", true).expect("allow");
@@ -704,6 +709,7 @@ mod tests {
                 "Grok Bot",
                 "this_mac",
                 Some("https://mac.example.ts.net:8443/mcp".into()),
+                None,
             )
             .expect("ask");
         queue.decide(&ticket.id, "", true).expect("late Allow");
@@ -725,7 +731,7 @@ mod tests {
         queue.on_waiting(Arc::new(|| {}));
         let resource = "https://mac.example.ts.net:8443/mcp";
         let ticket = queue
-            .ask_for_agent("Grok Bot", "this_mac", Some(resource.into()))
+            .ask_for_agent("Grok Bot", "this_mac", Some(resource.into()), None)
             .expect("ask");
         let pending = queue.pending().expect("pending");
         let shown = serde_json::to_value(&pending[0]).expect("Helper request");
