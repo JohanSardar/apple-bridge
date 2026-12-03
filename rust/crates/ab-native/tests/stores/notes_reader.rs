@@ -205,6 +205,38 @@ fn names(items: &[&str]) -> std::collections::BTreeSet<String> {
 }
 
 #[test]
+fn notes_read_current_and_legacy_creation_dates() {
+    let mut store = Lifecycle::open("creation-date");
+    store
+        .db
+        .execute_batch(
+            "ALTER TABLE ZICCLOUDSYNCINGOBJECT ADD COLUMN ZCREATIONDATE1 REAL;
+         ALTER TABLE ZICCLOUDSYNCINGOBJECT ADD COLUMN ZCREATIONDATE3 REAL;
+         UPDATE ZICCLOUDSYNCINGOBJECT SET ZCREATIONDATE1=60,ZCREATIONDATE3=120 WHERE Z_PK=20;",
+        )
+        .unwrap();
+    for expected in ["2001-01-01T00:02:00.000Z", "2001-01-01T00:01:00.000Z"] {
+        let pending = store.reader.reconcile(&store.context).unwrap();
+        let live = pending
+            .batch
+            .observations
+            .iter()
+            .find(|row| row.native_key == "live")
+            .unwrap();
+        let record: serde_json::Value =
+            serde_json::from_str(live.data.as_ref().unwrap().get()).unwrap();
+        assert_eq!(record["created_at"], expected);
+        store.reader.commit(pending).unwrap();
+        store
+            .db
+            .execute_batch(
+                "UPDATE ZICCLOUDSYNCINGOBJECT SET ZCREATIONDATE3=NULL,Z_OPT=Z_OPT+1 WHERE Z_PK=20",
+            )
+            .unwrap();
+    }
+}
+
+#[test]
 fn a_first_scan_reports_what_the_store_no_longer_shows_and_never_publishes_it() {
     let mut store = Lifecycle::open("first-scan");
     let (upserts, absences) = store.scan();

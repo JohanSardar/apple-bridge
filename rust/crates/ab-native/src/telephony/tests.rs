@@ -23,6 +23,33 @@ fn fixture() -> (std::path::PathBuf, std::path::PathBuf, Context) {
 }
 
 #[test]
+fn call_history_keeps_cellular_facetime_and_third_party_calls() {
+    let (root, _, context) = fixture();
+    let path = root.join("store/calls.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE Z_METADATA(Z_UUID TEXT);
+         INSERT INTO Z_METADATA VALUES ('synthetic');
+         CREATE TABLE ZCALLRECORD(Z_PK INTEGER,ZADDRESS TEXT,ZNAME TEXT,ZDATE REAL,ZDURATION REAL,ZORIGINATED INTEGER,ZANSWERED INTEGER,ZSERVICE_PROVIDER TEXT,ZCALLTYPE INTEGER);
+         INSERT INTO ZCALLRECORD VALUES
+         (1,'synthetic','',10,2,1,1,'com.apple.telephony',0),
+         (2,'synthetic','',20,4,1,1,'com.apple.FaceTime',8),
+         (3,'synthetic','',30,6,0,1,'net.whatsapp.WhatsApp',0);",
+    )
+    .unwrap();
+    let pending = calls(&path, &State::default(), &context, false, 100).unwrap();
+    let records = serde_json::to_value(&pending.batch.observations).unwrap();
+    for (index, service) in ["cellular", "FaceTime video", "voip"]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(records[index]["data"]["service"], service);
+    }
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn voicemail_retries_audio_arriving_during_a_missing_staging_attempt() {
     let (root, audio, context) = fixture();
     let mut reader = VoicemailReader::open(&root.join("staging")).unwrap();

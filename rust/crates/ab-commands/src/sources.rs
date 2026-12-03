@@ -423,7 +423,7 @@ fn notes(c: &Command, a: &Args) -> Result<(), Error> {
             update
                 && s(a, "folder_id").is_empty()
                 && p(a, "title")
-                && s(a, "title").starts_with("Bridge Test [ab-test")
+                && !s(a, "title").trim().is_empty()
                 && !p(a, "plain_text")
                 && s(a, "mode").is_empty()
         }

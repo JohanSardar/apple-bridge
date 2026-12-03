@@ -91,30 +91,59 @@ impl<'a> Reader<'a> {
     fn byte(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
-    fn integer(&mut self, initial: Option<u8>) -> Result<i64> {
+    fn integer(&mut self, initial: Option<u8>, signed: bool) -> Result<i64> {
         let tag = match initial {
             Some(v) => v,
             None => self.byte()?,
         };
         match tag {
             0x81 => {
-                let b = self.take(2)?;
-                Ok(i64::from(i16::from_le_bytes([b[0], b[1]])))
+                let bytes = self
+                    .take(2)?
+                    .try_into()
+                    .map_err(|_| DecodeError::Malformed)?;
+                Ok(if signed {
+                    i64::from(i16::from_le_bytes(bytes))
+                } else {
+                    i64::from(u16::from_le_bytes(bytes))
+                })
             }
             0x82 => {
-                let b = self.take(4)?;
-                Ok(i64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+                let bytes = self
+                    .take(4)?
+                    .try_into()
+                    .map_err(|_| DecodeError::Malformed)?;
+                Ok(if signed {
+                    i64::from(i32::from_le_bytes(bytes))
+                } else {
+                    i64::from(u32::from_le_bytes(bytes))
+                })
+            }
+            0x83 => {
+                let bytes = self
+                    .take(8)?
+                    .try_into()
+                    .map_err(|_| DecodeError::Malformed)?;
+                if signed {
+                    Ok(i64::from_le_bytes(bytes))
+                } else {
+                    i64::try_from(u64::from_le_bytes(bytes)).map_err(|_| DecodeError::Limit)
+                }
             }
             0x80..=0x91 => Err(DecodeError::Unsupported),
-            _ => Ok(i64::from(i8::from_ne_bytes([tag]))),
+            _ if signed => Ok(i64::from(i8::from_ne_bytes([tag]))),
+            _ => Ok(i64::from(tag)),
         }
     }
     fn raw_string(&mut self) -> Result<Vec<u8>> {
-        let n = usize::try_from(self.integer(None)?).map_err(|_| DecodeError::Malformed)?;
+        let n = usize::try_from(self.integer(None, false)?).map_err(|_| DecodeError::Malformed)?;
         Ok(self.take(n)?.to_vec())
     }
     fn reference_index(&mut self, tag: u8) -> Result<usize> {
-        usize::try_from(self.integer(Some(tag))? + 110).map_err(|_| DecodeError::Malformed)
+        self.integer(Some(tag), true)?
+            .checked_add(110)
+            .and_then(|index| usize::try_from(index).ok())
+            .ok_or(DecodeError::Malformed)
     }
     fn shared_string(&mut self) -> Result<Option<Vec<u8>>> {
         let tag = self.byte()?;
@@ -153,7 +182,7 @@ impl<'a> Reader<'a> {
         self.enter()?;
         let name = String::from_utf8(self.shared_string()?.ok_or(DecodeError::Malformed)?)
             .map_err(|_| DecodeError::Malformed)?;
-        self.integer(None)?;
+        self.integer(None, true)?;
         let slot = self.references.len();
         self.references.push(Value::Null);
         let mut names = vec![name];
@@ -216,14 +245,14 @@ impl<'a> Reader<'a> {
                 b'+' => Value::Bytes(self.raw_string()?),
                 b'c' | b'C' | b'B' => Value::Number(i64::from(self.byte()?)),
                 b'i' | b'I' | b's' | b'S' | b'l' | b'L' | b'q' | b'Q' => {
-                    Value::Number(self.integer(None)?)
+                    Value::Number(self.integer(None, kind.is_ascii_lowercase())?)
                 }
                 b'f' | b'd' => {
                     if self.data.get(self.position) == Some(&0x83) {
                         self.position += 1;
                         Value::Bytes(self.take(if kind == b'd' { 8 } else { 4 })?.to_vec())
                     } else {
-                        Value::Number(self.integer(None)?)
+                        Value::Number(self.integer(None, true)?)
                     }
                 }
                 b'*' => {
@@ -426,7 +455,7 @@ impl<'a> Reader<'a> {
             || self.byte()? != 4
             || self.byte()? != 11
             || self.take(11)? != b"streamtyped"
-            || self.integer(None)? != 1000
+            || self.integer(None, false)? != 1000
         {
             return Err(DecodeError::Unsupported);
         }

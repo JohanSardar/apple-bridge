@@ -2,8 +2,13 @@ use crate::{
     capture::{self, Context, Error, Observation, Result, Snapshot},
     mail_url,
 };
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, path::Path, time::Duration};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 const GENERATION: &str = "SELECT 'mail-v10'";
 pub fn coverage() -> Value {
     json!({"fields":"partial","missing":["account settings, recipients, attachment files and local body availability require qualification"]})
@@ -35,8 +40,9 @@ fn projection(
     reader: &Snapshot,
     rows: Vec<capture::Row>,
     context: &Context,
+    active: &str,
 ) -> Result<Vec<Observation>> {
-    let mailboxes=reader.query("SELECT CAST(b.ROWID AS TEXT) AS native_key,b.url,COUNT(m.ROWID) AS message_count,SUM(CASE WHEN m.read=0 THEN 1 ELSE 0 END) AS unread_count FROM mailboxes b LEFT JOIN messages m ON m.mailbox=b.ROWID GROUP BY b.ROWID ORDER BY b.ROWID",&[],100_000,Duration::from_secs(5))?;
+    let mailboxes=reader.query(&format!("SELECT CAST(b.ROWID AS TEXT) AS native_key,b.url,COUNT(m.ROWID) AS message_count,SUM(CASE WHEN m.read=0 THEN 1 ELSE 0 END) AS unread_count FROM mailboxes b LEFT JOIN messages m ON m.mailbox=b.ROWID AND {active} GROUP BY b.ROWID ORDER BY b.ROWID"),&[],100_000,Duration::from_secs(5))?;
     let mut accounts = BTreeSet::new();
     let mut observations = Vec::new();
     for row in mailboxes {
@@ -100,11 +106,21 @@ struct State {
     generation: String,
     keys: BTreeSet<String>,
     material: Vec<String>,
+    complete: bool,
+    version: Option<(u64, i64)>,
     revision: u64,
+}
+#[derive(Debug)]
+struct Monitor {
+    path: PathBuf,
+    identity: capture::Identity,
+    epoch: u64,
+    db: Connection,
 }
 #[derive(Debug, Default)]
 pub struct Reader {
     state: State,
+    monitor: Option<Monitor>,
 }
 #[derive(Debug, serde::Serialize)]
 pub struct Pending {
@@ -147,7 +163,12 @@ impl Reader {
         } else {
             ""
         };
-        let rows=reader.query_partial(&format!("SELECT CAST(m.ROWID AS TEXT) AS native_key, m.mailbox, b.url, coalesce(s.subject,'') AS subject, coalesce(a.address,'') AS sender, m.date_received, m.read, coalesce(m.message_id,'') AS message_id{flags} FROM messages m LEFT JOIN mailboxes b ON b.ROWID=m.mailbox LEFT JOIN subjects s ON s.ROWID=m.subject LEFT JOIN addresses a ON a.ROWID=m.sender ORDER BY m.ROWID"),&[],max_rows,Duration::from_secs(5))?;
+        let active = if reader.has_column("messages", "deleted")? {
+            "COALESCE(m.deleted, 0) = 0"
+        } else {
+            "1"
+        };
+        let rows=reader.query_partial(&format!("SELECT CAST(m.ROWID AS TEXT) AS native_key, m.mailbox, b.url, coalesce(s.subject,'') AS subject, coalesce(a.address,'') AS sender, m.date_received, m.read, coalesce(m.message_id,'') AS message_id{flags} FROM messages m LEFT JOIN mailboxes b ON b.ROWID=m.mailbox LEFT JOIN subjects s ON s.ROWID=m.subject LEFT JOIN addresses a ON a.ROWID=m.sender WHERE {active} ORDER BY m.ROWID"),&[],max_rows,Duration::from_secs(5))?;
         let mut keys = BTreeSet::new();
         for row in &rows.rows {
             let key = capture::text(row, "native_key");
@@ -155,13 +176,8 @@ impl Reader {
                 return Err(Error::Corrupt);
             }
         }
+        let mut observations = projection(&reader, rows.rows, context, active)?;
         let complete = rows.complete && reader.is_current(GENERATION)?;
-        let mut observations = projection(&reader, rows.rows, context)?;
-        if complete && update_state && reader.generation == self.state.generation {
-            for key in self.state.keys.difference(&keys) {
-                observations.push(capture::absent("mail.message", key, None, context));
-            }
-        }
         let material = observations
             .iter()
             .map(|row| {
@@ -170,6 +186,11 @@ impl Reader {
                 serde_json::to_string(&row).map_err(Error::from)
             })
             .collect::<Result<Vec<_>>>()?;
+        if complete && update_state && reader.generation == self.state.generation {
+            for key in self.state.keys.difference(&keys) {
+                observations.push(capture::absent("mail.message", key, None, context));
+            }
+        }
         let next = State {
             generation: if complete && update_state {
                 reader.generation.clone()
@@ -182,6 +203,8 @@ impl Reader {
                 self.state.keys.clone()
             },
             material,
+            complete,
+            version: None,
             revision: self.state.revision.checked_add(1).ok_or(Error::Conflict)?,
         };
         let batch = capture::Batch {
@@ -213,12 +236,54 @@ impl Reader {
         context: &Context,
         max_rows: usize,
     ) -> Result<Option<Pending>> {
-        let pending = self.snapshot(path, context, max_rows, true)?;
-        if self.state.material == pending.next.material {
+        let version = self.database_version(path)?;
+        if self.state.version == Some(version) {
+            return Ok(None);
+        }
+        let mut pending = self.snapshot(path, context, max_rows, true)?;
+        if pending.next.complete {
+            pending.next.version = Some(version);
+        }
+        if (self.state.generation == pending.batch.generation || !pending.next.complete)
+            && self.state.complete == pending.next.complete
+            && self.state.material == pending.next.material
+            && pending
+                .batch
+                .observations
+                .iter()
+                .all(|row| row.kind != "absent")
+        {
             self.commit(pending)?;
             return Ok(None);
         }
         Ok(Some(pending))
+    }
+    fn database_version(&mut self, path: &Path) -> Result<(u64, i64)> {
+        let identity = capture::identity(path)?;
+        let monitor = match &mut self.monitor {
+            Some(monitor) if monitor.path == path && monitor.identity == identity => monitor,
+            slot => {
+                let epoch = slot.as_ref().map_or(0, |monitor| monitor.epoch);
+                let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                db.busy_timeout(Duration::from_millis(250))?;
+                if identity != capture::identity(path)? {
+                    return Err(Error::Conflict);
+                }
+                slot.insert(Monitor {
+                    path: path.into(),
+                    identity,
+                    epoch: epoch.checked_add(1).ok_or(Error::Conflict)?,
+                    db,
+                })
+            }
+        };
+        let version = monitor
+            .db
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        if monitor.identity != capture::identity(path)? {
+            return Err(Error::Conflict);
+        }
+        Ok((monitor.epoch, version))
     }
     pub fn commit(&mut self, pending: Pending) -> Result<()> {
         if self.state.revision != pending.revision {

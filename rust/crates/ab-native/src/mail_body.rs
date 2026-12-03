@@ -126,6 +126,20 @@ pub fn decode(data: &[u8], partial: bool) -> Result<Value> {
 fn latin(bytes: &[u8]) -> String {
     bytes.iter().copied().map(char::from).collect()
 }
+fn windows_1252(bytes: &[u8]) -> String {
+    const EXTENSIONS: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
+        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
+        'ž', 'Ÿ',
+    ];
+    bytes
+        .iter()
+        .map(|&byte| match byte {
+            0x80..=0x9f => EXTENSIONS[usize::from(byte - 0x80)],
+            _ => char::from(byte),
+        })
+        .collect()
+}
 fn unlatin(value: &str) -> Result<Vec<u8>> {
     value
         .chars()
@@ -318,13 +332,17 @@ fn mime(input: &str, depth: usize, partial: &mut bool) -> Result<(String, String
     let Some(bytes) = decoded(payload, &encoding, partial)? else {
         return Ok((String::new(), String::new()));
     };
-    let text = if lower.contains("iso-8859-1") {
-        latin(&bytes)
-    } else if let Ok(value) = String::from_utf8(bytes) {
-        value
-    } else {
-        *partial = true;
-        return Ok((String::new(), String::new()));
+    let charset = lower.split(';').skip(1).find_map(|parameter| {
+        let (name, value) = parameter.split_once('=')?;
+        (name.trim() == "charset").then(|| value.trim().trim_matches('"'))
+    });
+    let text = match charset {
+        Some("iso-8859-1" | "latin1" | "latin-1") => latin(&bytes),
+        Some("windows-1252" | "cp1252") => windows_1252(&bytes),
+        _ => String::from_utf8(bytes).unwrap_or_else(|error| {
+            *partial = true;
+            windows_1252(error.as_bytes())
+        }),
     };
     if lower.starts_with("text/plain") {
         Ok((text, String::new()))

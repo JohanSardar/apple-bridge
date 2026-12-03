@@ -82,12 +82,12 @@ pub fn number(row: &Row, key: &str) -> f64 {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Identity {
+pub(crate) struct Identity {
     device: u64,
     inode: u64,
     created: Option<SystemTime>,
 }
-fn identity(path: &Path) -> Result<Identity> {
+pub(crate) fn identity(path: &Path) -> Result<Identity> {
     let m = std::fs::metadata(path)?;
     Ok(Identity {
         device: m.dev(),
@@ -286,9 +286,7 @@ impl Snapshot {
                         String::from_utf8_lossy(v.split(|b| *b == 0).next().unwrap_or_default())
                             .into_owned()
                     } else {
-                        std::str::from_utf8(v)
-                            .map_err(|_| Error::Corrupt)?
-                            .to_owned()
+                        String::from_utf8_lossy(v).into_owned()
                     }),
                     ValueRef::Blob(v) => Cell::Blob(v.to_vec()),
                 };
@@ -396,15 +394,20 @@ pub fn absent(
     }
 }
 #[allow(clippy::cast_possible_truncation)]
-pub fn timestamp(time: f64) -> Result<String> {
+pub(crate) fn rounded_timestamp(time: f64) -> Option<jiff::Timestamp> {
     if !time.is_finite() || !(-1e12..1e12).contains(&time) {
-        return Err(Error::Corrupt);
+        return None;
     }
-    let t = jiff::Timestamp::new(
-        time.floor() as i64,
-        ((time - time.floor()) * 1e9).round() as i32,
+    let seconds = time.floor() as i64;
+    let nanos = ((time - time.floor()) * 1e9).round() as i32;
+    jiff::Timestamp::new(
+        seconds + i64::from(nanos / 1_000_000_000),
+        nanos % 1_000_000_000,
     )
-    .map_err(|_| Error::Corrupt)?;
+    .ok()
+}
+pub fn timestamp(time: f64) -> Result<String> {
+    let t = rounded_timestamp(time).ok_or(Error::Corrupt)?;
     Ok(format!(
         "{}.{:03}Z",
         t.strftime("%Y-%m-%dT%H:%M:%S"),

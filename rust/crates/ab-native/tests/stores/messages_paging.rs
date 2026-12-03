@@ -153,3 +153,82 @@ fn history_scan_resumes_from_a_saved_cursor() -> Fallible<()> {
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn reconciliation_emits_absent_candidates_once_across_multiple_batches() -> Fallible<()> {
+    let root = directory("absent-batches")?;
+    let writer = fixture(&root, 0)?;
+    let mut reader = Reader::open(&root.join("chat.db"), &root)?;
+    reader.resume_candidates(
+        "messages.message",
+        (1..=260).map(|row| format!("msg-{row}")),
+    )?;
+    let first = reader.poll(true)?;
+    assert_eq!(
+        first
+            .iter()
+            .flat_map(|batch| &batch.observations)
+            .filter(|observation| observation.kind == "absent")
+            .count(),
+        260
+    );
+    insert(&writer, 300, 300)?;
+    assert!(
+        reader
+            .poll(true)?
+            .iter()
+            .flat_map(|batch| &batch.observations)
+            .all(|observation| observation.kind != "absent")
+    );
+    drop(reader);
+    drop(writer);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn missing_attachment_names_and_unsupported_bodies_keep_readable_metadata() -> Fallible<()> {
+    let root = directory("missing-attachment")?;
+    let writer = fixture(&root, 1)?;
+    writer.execute_batch(
+        "ALTER TABLE message ADD COLUMN attributedBody BLOB;
+         UPDATE message SET attributedBody=x'000102';
+         CREATE TABLE attachment(guid TEXT,filename TEXT);
+         INSERT INTO attachment VALUES('missing',''), ('present','~/Library/Messages/Attachments/name.txt');",
+    )?;
+    let mut reader = Reader::open(&root.join("chat.db"), &root)?;
+    let attachment_dir = root.join("Library/Messages/Attachments");
+    std::fs::create_dir_all(&attachment_dir)?;
+    let file = attachment_dir.join("name.txt");
+    std::fs::write(&file, "synthetic")?;
+    let batches = reader.poll(true)?;
+    let observations = batches.iter().flat_map(|batch| &batch.observations);
+    let message = observations
+        .clone()
+        .find(|row| row.native_key == "msg-1")
+        .ok_or("missing message")?;
+    assert_eq!(message.data["text"], "text 1");
+    assert_eq!(message.data["parts"][0]["text"], "text 1");
+    assert_eq!(message.data["decode_status"], "undecoded");
+    let missing = observations
+        .clone()
+        .find(|row| row.native_key == "missing")
+        .ok_or("missing attachment observation")?;
+    assert_eq!(missing.data["filename"], "");
+    assert_eq!(missing.data["blob"]["reason"], "missing_filename");
+    let present = observations
+        .clone()
+        .find(|row| row.native_key == "present")
+        .ok_or("present attachment missing")?;
+    assert_eq!(present.data["filename"], "name.txt");
+    assert_eq!(present.data["blob"]["state"], "present");
+    assert_eq!(
+        reader.attachment_path("~/Library/Messages/Attachments/name.txt"),
+        Some(file.canonicalize()?)
+    );
+    assert!(reader.attachment_path("~/chat.db").is_none());
+    drop(reader);
+    drop(writer);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

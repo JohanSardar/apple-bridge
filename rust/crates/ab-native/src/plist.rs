@@ -102,7 +102,7 @@ impl Reader<'_, '_> {
             }
             let size = 1 << (length & 15);
             count = index(self.integer(body + 1, size)?)?;
-            if count > 100_000 {
+            if matches!(kind, 10 | 13) && count > 100_000 {
                 return Err(DecodeError::Limit);
             }
             body += 1 + size;

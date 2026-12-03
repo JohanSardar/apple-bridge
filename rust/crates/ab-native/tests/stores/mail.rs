@@ -162,3 +162,93 @@ fn a_flag_reaches_the_record_and_clearing_it_returns_to_null() {
     drop(db);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn local_mail_poll_filters_deleted_messages_and_resumes_on_external_writes() {
+    use ab_native::{capture::Context, mail};
+    let root = std::env::temp_dir().join(format!("ab-mail-local-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("Envelope Index");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE mailboxes(url TEXT);
+         CREATE TABLE subjects(subject TEXT);
+         CREATE TABLE addresses(address TEXT);
+         CREATE TABLE messages(mailbox INTEGER,subject INTEGER,sender INTEGER,date_received REAL,read INTEGER,message_id TEXT,deleted INTEGER);
+         INSERT INTO mailboxes VALUES ('LoCaL:///Project%20Mail');
+         INSERT INTO subjects VALUES (CAST(x'44806674' AS TEXT));
+         INSERT INTO addresses VALUES ('synthetic@invalid');
+         INSERT INTO messages VALUES (1,1,1,1,0,'',NULL),(1,1,1,1,0,'',1);",
+    )
+    .unwrap();
+    let context = Context {
+        observed_at: "2026-01-01T00:00:00.000Z".into(),
+        checkpoint: "a".into(),
+        scan_id: "a".into(),
+    };
+    let mut reader = mail::Reader::default();
+    let partial = reader.poll(&path, &context, 0).unwrap().unwrap();
+    assert_eq!(partial.batch.completion_evidence, "partial");
+    reader.commit(partial).unwrap();
+
+    let first = reader.poll(&path, &context, 1).unwrap().unwrap();
+    assert_eq!(first.batch.completion_evidence, "complete");
+    let records = serde_json::to_value(&first.batch.observations).unwrap();
+    assert_eq!(records[0]["native_key"], "local");
+    assert_eq!(records[1]["data"]["name"], "Project Mail");
+    assert_eq!(records[1]["data"]["message_count"], 1.0);
+    assert_eq!(records[1]["data"]["unread_count"], 1.0);
+    assert_eq!(records[2]["data"]["subject"], "D�ft");
+    assert_eq!(first.batch.observations.len(), 3);
+    reader.commit(first).unwrap();
+    assert!(reader.poll(&path, &context, 0).unwrap().is_none());
+
+    db.execute_batch("UPDATE messages SET deleted=1 WHERE ROWID=1")
+        .unwrap();
+    let changed = reader.poll(&path, &context, 1).unwrap().unwrap();
+    let records = serde_json::to_value(&changed.batch.observations).unwrap();
+    assert_eq!(records[1]["data"]["message_count"], 0.0);
+    assert_eq!(records[1]["data"]["unread_count"], 0.0);
+    assert_eq!(records[2]["kind"], "absent");
+    assert_eq!(records[2]["native_key"], "1");
+    reader.commit(changed).unwrap();
+    assert!(reader.poll(&path, &context, 1).unwrap().is_none());
+
+    drop(db);
+    std::fs::rename(&path, root.join("old")).unwrap();
+    let replacement = rusqlite::Connection::open(&path).unwrap();
+    replacement.execute_batch(
+        "CREATE TABLE mailboxes(url TEXT);
+         CREATE TABLE subjects(subject TEXT);
+         CREATE TABLE addresses(address TEXT);
+         CREATE TABLE messages(mailbox INTEGER,subject INTEGER,sender INTEGER,date_received REAL,read INTEGER,message_id TEXT);
+         INSERT INTO mailboxes VALUES ('local:///Archive');",
+    )
+    .unwrap();
+    let replaced = reader.poll(&path, &context, 1).unwrap().unwrap();
+    let records = serde_json::to_value(&replaced.batch.observations).unwrap();
+    assert_eq!(records[1]["data"]["name"], "Archive");
+    drop(reader);
+    drop(replacement);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn windows_1252_mail_preserves_smart_punctuation() {
+    for content_type in ["text/plain; charset=\"Windows-1252\"", "text/plain"] {
+        let payload = format!("Content-Type: {content_type}\n\n");
+        let text = b"\x93synthetic\x94 \x97 mail";
+        let mut emlx = format!("{}\n{payload}", payload.len() + text.len()).into_bytes();
+        emlx.extend(text);
+        let actual = ab_native::mail_body::decode(&emlx, false).unwrap();
+        assert_eq!(actual["plain_text"], "“synthetic” — mail");
+        assert_eq!(
+            actual["state"],
+            if content_type.contains("charset") {
+                "downloaded"
+            } else {
+                "partial"
+            }
+        );
+    }
+}

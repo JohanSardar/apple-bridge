@@ -3,7 +3,7 @@ use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell},
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Seek, SeekFrom},
@@ -129,9 +129,8 @@ pub struct Reader {
     pins: Option<Vec<String>>,
     pins_stamp: Option<(u64, i64, i64, u64)>,
     path: PathBuf,
-    root: PathBuf,
+    root: OnceCell<PathBuf>,
     home: PathBuf,
-    cwd_name: String,
     db: Connection,
     identity: (u64, u64),
     wal_identity: Option<u64>,
@@ -189,6 +188,10 @@ impl Reader {
         let generation =
             crate::body_digest(format!("{}:{}{signature}", identity.0, identity.1).as_bytes());
         let schema_version = db.query_row("PRAGMA schema_version", [], |r| r.get(0))?;
+        let root = home
+            .join("Library/Messages/Attachments")
+            .canonicalize()
+            .map_or_else(|_| OnceCell::new(), OnceCell::from);
         Ok(Self {
             pending_scan: None,
             reconciliation_requested: false,
@@ -196,14 +199,7 @@ impl Reader {
             pins_stamp: None,
             path: path.into(),
             home: home.into(),
-            cwd_name: std::env::current_dir()
-                .ok()
-                .map(|p| {
-                    p.file_name()
-                        .map_or_else(|| "/".into(), |n| n.to_string_lossy().into_owned())
-                })
-                .unwrap_or_default(),
-            root: home.join("Library/Messages/Attachments"),
+            root,
             db,
             identity,
             wal_identity: fs::metadata(format!("{}-wal", path.display()))
@@ -812,17 +808,12 @@ impl Reader {
                 .entry(native_key.into())
                 .or_insert_with(|| self.native_hashes.get(native_key).copied());
             self.hashes.remove(&key);
+            self.candidates.remove(&key);
             self.native_hashes.remove(native_key);
         }
         self.batch(batches, absent, false, true);
         self.candidates
             .retain(|key| !seen.contains(key) && !final_small.contains(key));
-        for item in batches
-            .last()
-            .map_or(&[][..], |b| b.observations.as_slice())
-        {
-            self.candidates.remove(&item.key());
-        }
         self.reconciled = Some(version);
 
         Ok(())
@@ -955,13 +946,21 @@ impl Reader {
         } else {
             PathBuf::from(value)
         };
-        let root = fs::canonicalize(&self.root)
-            .map_err(|error| std::io::Error::new(ErrorKind::PermissionDenied, error))?;
+        let root = if let Some(root) = self.root.get() {
+            root
+        } else {
+            let root = self
+                .home
+                .join("Library/Messages/Attachments")
+                .canonicalize()
+                .map_err(|error| std::io::Error::new(ErrorKind::PermissionDenied, error))?;
+            self.root.get_or_init(|| root)
+        };
         let resolved = fs::canonicalize(&path).or_else(|_| {
             let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
             fs::canonicalize(parent).map(|parent| parent.join(path.file_name().unwrap_or_default()))
         })?;
-        if resolved.starts_with(&root) && resolved != root {
+        if resolved.starts_with(root) && resolved != *root {
             Ok(resolved)
         } else {
             Err(ErrorKind::PermissionDenied.into())
