@@ -583,7 +583,7 @@ fn whole_item_reads_are_never_trimmed() {
         "apple_read",
         &input(json!({"operation": "bridge.get_record"})),
     ) {
-        crate::mcp_answer::fit(&mut record, crate::mcp_answer::MAX_TOKENS);
+        crate::mcp_answer::fit(&mut record, crate::mcp_answer::MAX_TOKENS, true);
     }
     assert_eq!(
         record["records"][0]["data"]["plain_text"]

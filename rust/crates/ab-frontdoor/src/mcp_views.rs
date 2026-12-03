@@ -29,18 +29,32 @@ pub(crate) fn model_window(
     input: &Map<String, Value>,
     arguments: &Map<String, Value>,
 ) -> Option<Window> {
-    let model_paged = operation.name == "notes.list"
+    let model_paged = matches!(operation.name.as_str(), "calendar.agenda" | "notes.list")
         || operation.name == "reminders.items" && text(arguments, "smart") != Some("today");
-    (model_paged && !flag(input, "verbose") && !input.contains_key("fields"))
-        .then(|| read_window(input, arguments))
+    (model_paged
+        && (!flag(input, "verbose") || input.contains_key("offset") || input.contains_key("limit")))
+    .then(|| read_window(input, arguments))
 }
 
-fn model_page(raw: &Value, returned: usize, window: Window, narrow: &str) -> Value {
-    let total = raw["count"].as_u64().and_then(|n| usize::try_from(n).ok());
-    let next = raw["next_offset"]
+pub(crate) fn model_page(raw: &Value, returned: usize, window: Window, narrow: &str) -> Value {
+    let fetched = raw["records"].as_array().map_or(returned, Vec::len);
+    let end = window.offset.saturating_add(fetched);
+    let upstream = mcp_answer::upstream_cursor(raw);
+    let total = raw["count"]
         .as_u64()
-        .map(|offset| json!({"offset": offset}));
+        .and_then(|n| usize::try_from(n).ok())
+        .or_else(|| upstream.is_none().then_some(end));
+    let next = if returned < fetched {
+        Some(json!({"offset": window.offset.saturating_add(returned)}))
+    } else {
+        upstream
+    };
     let mut page = mcp_answer::cursor_page(returned, next, total, narrow);
+    if total.is_none() {
+        page["total"] = json!(format!("more than {end}"));
+    } else if raw["count"].is_null() && returned == 0 && window.offset > 0 {
+        page["total"] = json!(format!("at most {}", window.offset));
+    }
     if window.offset > 0 {
         page["offset"] = json!(window.offset);
     }
@@ -76,6 +90,17 @@ impl Call<'_> {
         Ok(())
     }
 
+    pub(crate) async fn check_empty_read(&self, operation: &str, raw: &Value) -> Step<()> {
+        let source = match operation {
+            "notes.list" if section_items(raw, "notes").next().is_none() => "notes",
+            "reminders.items" if reminder_records(raw).next().is_none() => "reminders",
+            "calendar.agenda" if raw["records"].as_array().is_some_and(Vec::is_empty) => "calendar",
+            "calendar.range" if raw["events"].as_array().is_some_and(Vec::is_empty) => "calendar",
+            _ => return Ok(()),
+        };
+        self.require_ready(source).await
+    }
+
     pub(crate) async fn agent_view(
         &self,
         operation: &AgentOperation,
@@ -91,7 +116,30 @@ impl Call<'_> {
         {
             window.limit = mcp_answer::MAX_ITEMS;
         }
+        let narrow = "Pass narrower arguments; apple_describe lists them.";
+        if operation.name == "calendar.agenda" {
+            let mut value = shaped;
+            let records = value["records"].as_array_mut();
+            let returned = records.map_or(0, |records| {
+                for record in records.iter_mut() {
+                    *record = mcp_answer::list_item(record);
+                }
+                records.len()
+            });
+            value["page"] = model_page(raw, returned, window, narrow);
+            return Ok(value);
+        }
         let shape = if input.contains_key("fields") {
+            if model_window(operation, input, arguments).is_some() {
+                let returned = if operation.name == "notes.list" {
+                    section_items(raw, "notes").count()
+                } else {
+                    reminder_records(raw).count()
+                };
+                let mut value = shaped;
+                value["page"] = model_page(raw, returned, window, narrow);
+                return Ok(value);
+            }
             ""
         } else {
             operation.name.as_str()
@@ -123,7 +171,7 @@ impl Call<'_> {
                 paged(
                     &mut value,
                     window,
-                    "Pass narrower arguments; apple_describe lists them.",
+                    narrow,
                     mcp_answer::upstream_cursor(raw).as_ref(),
                 );
                 Ok(value)
@@ -164,52 +212,75 @@ impl Call<'_> {
             .and_then(|name| jiff::tz::TimeZone::get(name).ok())
             .unwrap_or(jiff::tz::TimeZone::UTC);
         let today = jiff::Timestamp::now().to_zoned(zone.clone()).date();
+        let view = text(input, "view");
         let mut due_today = Vec::new();
         let mut overdue = Vec::new();
-        self.visit_reminder_pages(arguments, raw, |section, item| {
-            let card = reminder_card(section, item, names);
-            match due_day(&item["reminder"]["data"], &zone) {
-                Some(day) if day < today => overdue.push((day, card)),
-                _ => due_today.push(card),
-            }
-        })
-        .await?;
+        if view != Some("upcoming") {
+            self.visit_reminder_pages(arguments, raw, |section, item| {
+                match due_day(&item["reminder"]["data"], &zone) {
+                    Some(day) if day < today => {
+                        if view != Some("due_today") {
+                            overdue.push((day, reminder_card(section, item, names)));
+                        }
+                    }
+                    _ if view != Some("overdue") => {
+                        due_today.push(reminder_card(section, item, names));
+                    }
+                    _ => {}
+                }
+            })
+            .await?;
+        }
         overdue.sort_by_key(|entry| std::cmp::Reverse(entry.0));
         let overdue: Vec<Value> = overdue.into_iter().map(|(_, card)| card).collect();
-        let mut scheduled = arguments.clone();
-        scheduled.insert("smart".into(), json!("scheduled"));
-        let found = self
-            .invoke(
-                self.operation("reminders.items")?,
-                &Value::Object(scheduled.clone()),
-            )
-            .await?;
-        let last = today
-            .checked_add(jiff::Span::new().days(UPCOMING_DAYS))
-            .unwrap_or(today);
         let mut upcoming = Vec::new();
-        self.visit_reminder_pages(&scheduled, &found, |section, item| {
-            if let Some(day) = due_day(&item["reminder"]["data"], &zone)
-                && day > today
-                && day <= last
-            {
-                upcoming.push((day, reminder_card(section, item, names)));
-            }
-        })
-        .await?;
+        if view.is_none_or(|view| view == "upcoming") {
+            let mut scheduled = arguments.clone();
+            scheduled.insert("smart".into(), json!("scheduled"));
+            let found;
+            let first = if view.is_none() {
+                found = self
+                    .invoke(
+                        self.operation("reminders.items")?,
+                        &Value::Object(scheduled.clone()),
+                    )
+                    .await?;
+                &found
+            } else {
+                raw
+            };
+            let last = today
+                .checked_add(jiff::Span::new().days(UPCOMING_DAYS))
+                .unwrap_or(today);
+            self.visit_reminder_pages(&scheduled, first, |section, item| {
+                if let Some(day) = due_day(&item["reminder"]["data"], &zone)
+                    && day > today
+                    && day <= last
+                {
+                    upcoming.push((day, reminder_card(section, item, names)));
+                }
+            })
+            .await?;
+        }
         upcoming.sort_by_key(|entry| entry.0);
         let upcoming: Vec<Value> = upcoming.into_iter().map(|(_, card)| card).collect();
         let call = |view: &str| json!({"tool": "apple_read", "arguments": {"operation": "reminders.list", "arguments": arguments, "view": view}});
-        if let Some(view) = input.get("view").and_then(Value::as_str) {
+        if let Some(view) = view {
             let chosen = match view {
                 "overdue" => overdue,
                 "upcoming" => upcoming,
                 _ => due_today,
             };
+            if chosen.len() <= window.offset {
+                self.require_ready("reminders").await?;
+            }
             let (items, page) = page(chosen, window, "Pass view due_today, overdue, or upcoming.");
             return Ok(
                 json!({"date": today.to_string(), "view": view, "reminders": items, "page": page}),
             );
+        }
+        if due_today.is_empty() && overdue.is_empty() && upcoming.is_empty() {
+            self.require_ready("reminders").await?;
         }
         let overdue_count = overdue.len();
         let upcoming_count = upcoming.len();
@@ -257,6 +328,14 @@ impl Call<'_> {
         }
         Ok(())
     }
+}
+
+fn section_items<'a>(raw: &'a Value, key: &'a str) -> impl Iterator<Item = &'a Value> {
+    raw["sections"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(move |section| section[key].as_array().into_iter().flatten())
 }
 
 fn reminder_records(raw: &Value) -> impl Iterator<Item = (&Value, &Value)> {

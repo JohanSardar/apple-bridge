@@ -2,7 +2,7 @@ use crate::{
     mcp_check::{self, Problem, day_start, local_time, mac_zone},
     mcp_facade::{
         Call, Outcome, Step, chat_summary, compact, contact_handles, contact_name, content, flag,
-        fold, message_summary, pick, request_id, source_of, text,
+        fold, message_summary, pick, request_id, source_of, source_problem, text,
     },
     mcp_registry::can,
 };
@@ -190,20 +190,18 @@ impl Call<'_> {
         let chats_operation = self.operation("messages.chats")?;
         let mut chats = Vec::new();
         for handle in handles {
-            if let Ok(found) = self
+            let found = self
                 .invoke(
                     chats_operation,
                     &json!({"participants": [handle], "limit": 5}),
                 )
-                .await
-            {
-                for chat in found["chats"].as_array().into_iter().flatten() {
-                    if !chats
-                        .iter()
-                        .any(|c: &Value| c["chat"]["id"] == chat["chat"]["id"])
-                    {
-                        chats.push(chat.clone());
-                    }
+                .await?;
+            for chat in found["chats"].as_array().into_iter().flatten() {
+                if !chats
+                    .iter()
+                    .any(|c: &Value| c["chat"]["id"] == chat["chat"]["id"])
+                {
+                    chats.push(chat.clone());
                 }
             }
         }
@@ -304,6 +302,7 @@ impl Call<'_> {
                 .candidates(json!(groups.iter().map(chat_summary).collect::<Vec<_>>()))
                 .hint("Ask the owner which group they mean, or read the newest one by passing its chat_id."));
             } else {
+                self.require_ready("messages").await?;
                 let mut problem = Problem::new("not_found", format!("no chat with {who}"))
                     .field("with")
                     .hint("messages_send with to starts a new conversation.");
@@ -330,6 +329,9 @@ impl Call<'_> {
                 .map(|items| items.iter().map(message_summary).collect())
                 .unwrap_or_default();
             let messages = self.with_names(messages).await;
+            if messages.is_empty() {
+                self.require_ready("messages").await?;
+            }
             let mut value = json!({
                 "chat_id": chat_id,
                 "messages": messages,
@@ -373,6 +375,9 @@ impl Call<'_> {
                 .as_array()
                 .map(|items| items.iter().map(message_summary).collect::<Vec<_>>())
                 .unwrap_or_default();
+            if messages.is_empty() {
+                self.require_ready("messages").await?;
+            }
             let mut value = json!({
                 "messages": self.with_names(messages).await,
                 "next": "Pass a message's chat_id to messages_read to read the conversation.",
@@ -429,9 +434,15 @@ impl Call<'_> {
         let operation = self.operation("messages.chats")?;
         let mut chats = Vec::new();
         let mut after: Option<String> = None;
-        let mut complete = false;
+        let unfiltered = everyone && since.is_none();
+        let end = window.offset.saturating_add(window.limit);
         for _ in 0..CHAT_PAGES {
-            let mut arguments = json!({"limit": 200});
+            let limit = if unfiltered {
+                end.saturating_sub(chats.len()).clamp(1, 200)
+            } else {
+                200
+            };
+            let mut arguments = json!({"limit": limit});
             if !filter.is_empty() {
                 arguments["filter"] = json!(filter);
             }
@@ -441,10 +452,13 @@ impl Call<'_> {
             let found = self.invoke(operation, &arguments).await?;
             chats.extend(found["chats"].as_array().cloned().unwrap_or_default());
             let Some(next) = found["next"].as_str().filter(|n| !n.is_empty()) else {
-                complete = true;
+                after = None;
                 break;
             };
             after = Some(next.to_owned());
+            if unfiltered && chats.len() >= end {
+                break;
+            }
         }
         let (mut spam, mut unknown, mut older) = (0, 0, 0);
         let mut kept = Vec::new();
@@ -465,11 +479,21 @@ impl Call<'_> {
                 kept.push(crate::mcp_views::chat_card(&chat_summary(chat)));
             }
         }
+        if kept.len() <= window.offset {
+            self.require_ready("messages").await?;
+        }
         let (kept, mut page) = crate::mcp_answer::page(kept, window, narrow);
-        if !complete {
+        if after.is_some() {
             page["total"] = json!(format!("more than {}", page["total"]));
             page["scanned"] = json!(chats.len());
             page["truncated"] = json!(true);
+            if page.get("next").is_none()
+                && unfiltered
+                && chats.len() >= end
+                && end < CHAT_PAGES * 200
+            {
+                page["next"] = json!({"offset": end});
+            }
             if page.get("next").is_none() {
                 let mut arguments = json!({"after": after});
                 if !filter.is_empty() {
@@ -562,6 +586,18 @@ impl Call<'_> {
                 .field("after")
                 .hint("Pass sources with the single source named in more, together with its after value."));
         }
+        let named = |source: &str| {
+            wanted
+                .as_ref()
+                .is_some_and(|w| w.iter().any(|name| name == source))
+        };
+        if after.is_some() && named("contacts") {
+            return Err(
+                Problem::new("invalid", "contacts search does not accept after")
+                    .field("after")
+                    .hint("Use contacts_find with a narrower query."),
+            );
+        }
         let want = |source: &str| {
             wanted
                 .as_ref()
@@ -576,18 +612,30 @@ impl Call<'_> {
         let mut skipped = Map::new();
         let mut more = Map::new();
         let mut failed = false;
+        let status = self.source_status().await;
+        let mut contacts_lookup = false;
         if want("photos") {
-            skipped.insert("photos".into(), json!("Photos has no text search; use apple_read with photos.search filters, or use photos_find for individual photos."));
+            let reason = if let Some(problem) = source_problem(&status, "photos") {
+                failed = true;
+                problem.message.clone()
+            } else {
+                "Photos has no text search; use apple_read with photos.search filters, or use photos_find for individual photos.".to_owned()
+            };
+            skipped.insert("photos".into(), json!(reason));
         }
         if want("contacts") && after.is_none() {
             if !can(self.principal, "contacts:read") {
                 skipped.insert("contacts".into(), json!("this agent cannot read contacts"));
+            } else if let Some(problem) = source_problem(&status, "contacts") {
+                failed = true;
+                skipped.insert("contacts".into(), json!(problem.message));
             } else if query.chars().count() > 64 {
                 skipped.insert(
                     "contacts".into(),
                     json!("text is longer than 64 characters"),
                 );
             } else {
+                contacts_lookup = true;
                 let fetch = limit.min(25);
                 match self
                     .invoke(
@@ -622,7 +670,12 @@ impl Call<'_> {
             }
         }
         if want("messages") || want("messages.message") {
-            if can(self.principal, "messages:read") {
+            if !can(self.principal, "messages:read") {
+                skipped.insert("messages".into(), json!("this agent cannot read messages"));
+            } else if let Some(problem) = source_problem(&status, "messages") {
+                failed = true;
+                skipped.insert("messages".into(), json!(problem.message));
+            } else {
                 let words: String = query.chars().take(512).collect();
                 let mut arguments = json!({"text": words, "limit": limit});
                 if let Some(after) = after {
@@ -657,8 +710,6 @@ impl Call<'_> {
                         skipped.insert("messages".into(), json!(problem.message));
                     }
                 }
-            } else {
-                skipped.insert("messages".into(), json!("this agent cannot read messages"));
             }
         }
         let search = self.operation("search")?;
@@ -668,7 +719,9 @@ impl Call<'_> {
             if !want(collection) || (QUIET.contains(&source) && !explicit(collection)) {
                 continue;
             }
-            if source == "messages" && collection == "messages.message" {
+            if source == "messages" && (collection == "messages.message" || !named(collection))
+                || collection == "contacts.contact" && contacts_lookup
+            {
                 continue;
             }
             if !can(self.principal, &format!("{source}:read")) {
@@ -677,6 +730,11 @@ impl Call<'_> {
                 {
                     hidden.push(source.to_owned());
                 }
+                continue;
+            }
+            if let Some(problem) = source_problem(&status, source) {
+                failed = true;
+                skipped.insert(source.to_owned(), json!(problem.message));
                 continue;
             }
             let mut arguments = json!({"text": query, "collection": collection, "limit": limit});
@@ -775,12 +833,12 @@ impl Call<'_> {
             })
     }
 
-    pub(crate) fn calendar_for(
+    pub(crate) async fn calendar_for(
         &self,
         wanted: Option<&str>,
         writable: bool,
+        list: &[Calendar],
     ) -> Step<(String, Option<String>)> {
-        let list = self.calendars()?;
         let entries: Vec<(String, String)> = list
             .iter()
             .filter(|c| !writable || c.writable)
@@ -801,7 +859,7 @@ impl Call<'_> {
                 ))
                 .hint("Use one of the candidates."));
         }
-        pick(
+        let picked = pick(
             "calendar",
             wanted,
             &entries,
@@ -810,7 +868,14 @@ impl Call<'_> {
             } else {
                 "calendar"
             },
-        )
+        );
+        if picked
+            .as_ref()
+            .is_err_and(|problem| problem.code == "not_found")
+        {
+            self.require_ready("calendar").await?;
+        }
+        picked
     }
 
     #[allow(clippy::too_many_lines)]
@@ -870,12 +935,23 @@ impl Call<'_> {
             }
             (start, end)
         };
-        let calendar = match text(input, "calendar") {
-            Some(wanted) => Some(self.calendar_for(Some(wanted), false)?),
+        let detail = flag(input, "detail");
+        let wanted = text(input, "calendar");
+        let calendars = if wanted.is_some() {
+            self.calendars()?
+        } else if detail {
+            Vec::new()
+        } else {
+            self.calendars().unwrap_or_default()
+        };
+        let calendar = match wanted {
+            Some(wanted) => Some(self.calendar_for(Some(wanted), false, &calendars).await?),
             None => None,
         };
         let calendar_id = calendar.as_ref().map(|(id, _)| id.clone());
-        let events: Vec<Value> = if let Some(words) = text(input, "text") {
+        let window = crate::mcp_answer::window(input, crate::mcp_answer::DEFAULT_ITEMS);
+        let narrow = "Pass calendar for one calendar, text to match titles, or a shorter range.";
+        let (events, page) = if let Some(words) = text(input, "text") {
             let mut arguments =
                 json!({"start": start, "end": end, "text": words, "time_zone": zone_name});
             if let Some(calendar) = &calendar_id {
@@ -884,12 +960,13 @@ impl Call<'_> {
             let found = self
                 .invoke(self.operation("calendar.range")?, &arguments)
                 .await?;
-            found["events"]
+            let events = found["events"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .map(|e| compact(&e["event"], false, None))
-                .collect()
+                .collect();
+            crate::mcp_answer::page(events, window, narrow)
         } else {
             let in_mac_zone = |raw: &str| {
                 raw.parse::<jiff::Timestamp>().map_or_else(
@@ -901,40 +978,36 @@ impl Call<'_> {
                     },
                 )
             };
-            let mut arguments = json!({"start": in_mac_zone(&start), "end": in_mac_zone(&end)});
+            let fetch = window.limit.max(50);
+            let mut arguments = json!({"start": in_mac_zone(&start), "end": in_mac_zone(&end), "offset": window.offset, "limit": fetch});
             if let Some(calendar) = &calendar_id {
                 arguments["calendar_id"] = json!(calendar);
             }
             let found = self
                 .invoke(self.operation("calendar.agenda")?, &arguments)
                 .await?;
-            found["records"]
+            let events: Vec<_> = found["records"]
                 .as_array()
                 .into_iter()
                 .flatten()
+                .take(window.limit)
                 .map(|e| compact(e, false, None))
-                .collect()
+                .collect();
+            let page = crate::mcp_views::model_page(&found, events.len(), window, narrow);
+            (events, page)
         };
-        let detail = flag(input, "detail");
-        let names: HashMap<String, String> = if detail {
-            HashMap::new()
-        } else {
-            self.calendars()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|calendar| (calendar.id, calendar.title))
-                .collect()
-        };
-        let events: Vec<Value> = if detail {
+        if events.is_empty() {
+            self.require_ready("calendar").await?;
+        }
+        let events = if detail {
             events
         } else {
+            let names = calendars
+                .into_iter()
+                .map(|calendar| (calendar.id, calendar.title))
+                .collect();
             events.iter().map(|e| event_card(e, &names)).collect()
         };
-        let (events, page) = crate::mcp_answer::page(
-            events,
-            crate::mcp_answer::window(input, crate::mcp_answer::DEFAULT_ITEMS),
-            "Pass calendar for one calendar, text to match titles, or a shorter range.",
-        );
         let mut value = json!({
             "start": start,
             "end": end,
@@ -1020,7 +1093,7 @@ impl Call<'_> {
             Some(id) if id.starts_with("cal_") && !can(self.principal, "calendar:read") => {
                 (id.to_owned(), None)
             }
-            wanted => self.calendar_for(wanted, true)?,
+            wanted => self.calendar_for(wanted, true, &self.calendars()?).await?,
         };
         arguments.insert("calendar_id".into(), json!(calendar_id));
         mcp_check::arguments(operation, Some(&Value::Object(arguments.clone())))?;
@@ -1248,7 +1321,17 @@ impl Call<'_> {
     }
 
     pub(crate) async fn photos_find(&self, input: &Map<String, Value>) -> Step<Outcome> {
-        if input.get("places") == Some(&json!(true)) {
+        if flag(input, "places") {
+            if let Some(key) = input
+                .keys()
+                .find(|key| !matches!(key.as_str(), "places" | "start" | "end"))
+            {
+                return Err(
+                    Problem::new("invalid", format!("{key} cannot be used with places"))
+                        .field(key)
+                        .hint("With places true, pass only start and end to filter by date."),
+                );
+            }
             return self.photos_places(input).await;
         }
         let limit = input
@@ -1257,6 +1340,7 @@ impl Call<'_> {
             .unwrap_or(20)
             .clamp(1, crate::mcp_registry::PHOTOS_FIND_MAX);
         let mut filters = input.clone();
+        filters.remove("places");
         filters.insert("limit".into(), json!(limit));
         let found = self
             .read_one(&Map::from_iter([
