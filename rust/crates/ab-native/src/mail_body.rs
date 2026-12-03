@@ -5,51 +5,87 @@ use crate::{
 
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     io::Read,
     path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
 };
 const LIMIT: usize = 32 << 20;
 fn result(state: &str, text: &str, html: &str) -> Value {
     json!({"state":state,"plain_text":text,"html":html})
 }
-fn find(root: &Path, id: &str) -> Result<Option<PathBuf>> {
+enum IndexedPath {
+    Unique(PathBuf),
+    Conflict,
+}
+
+type MailIndex = HashMap<String, IndexedPath>;
+type MailIndexes = Mutex<HashMap<PathBuf, Arc<Mutex<MailIndex>>>>;
+
+static MAIL_INDEXES: LazyLock<MailIndexes> = LazyLock::new(Mutex::default);
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() < 20 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn index(root: &Path) -> Result<MailIndex> {
     let mut directories = vec![root.to_path_buf()];
     let mut count = 0;
-    let mut found = None;
+    let mut paths = HashMap::new();
     while let Some(directory) = directories.pop() {
         for entry in std::fs::read_dir(directory)? {
             let entry = entry?;
-            if entry.file_name().to_string_lossy().starts_with('.') {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') {
                 continue;
             }
             count += 1;
             if count > 500_000 {
                 return Err(Error::Incomplete);
             }
-            let path = entry.path();
-            let name = entry.file_name();
-            if name == format!("{id}.emlx").as_str()
-                || name == format!("{id}.partial.emlx").as_str()
+            if let Some(id) = name
+                .strip_suffix(".partial.emlx")
+                .or_else(|| name.strip_suffix(".emlx"))
+                .filter(|id| valid_id(id))
             {
-                if found.is_some() {
-                    return Err(Error::Conflict);
-                }
-                found = Some(path.clone());
+                paths
+                    .entry(id.to_owned())
+                    .and_modify(|path| *path = IndexedPath::Conflict)
+                    .or_insert_with(|| IndexedPath::Unique(entry.path()));
             }
             if entry.file_type()?.is_dir() {
-                directories.push(path);
+                directories.push(entry.path());
             }
         }
     }
-    Ok(found)
+    Ok(paths)
+}
+
+fn find(root: &Path, id: &str) -> Result<Option<PathBuf>> {
+    let cache = Arc::clone(
+        MAIL_INDEXES
+            .lock()
+            .map_err(|_| Error::Conflict)?
+            .entry(root.to_path_buf())
+            .or_default(),
+    );
+    let mut known = cache.lock().map_err(|_| Error::Conflict)?;
+    if let Some(IndexedPath::Unique(path)) = known.get(id)
+        && path.is_file()
+    {
+        return Ok(Some(path.clone()));
+    }
+    *known = index(root)?;
+    match known.get(id) {
+        Some(IndexedPath::Unique(path)) => Ok(Some(path.clone())),
+        Some(IndexedPath::Conflict) => Err(Error::Conflict),
+        None => Ok(None),
+    }
 }
 pub fn read(args: &Value, root: &Path) -> Result<Value> {
     let id = args["message_id"].as_str().ok_or(Error::Corrupt)?;
-    if args.as_object().is_none_or(|o| o.len() != 1)
-        || id.is_empty()
-        || id.len() >= 20
-        || !id.bytes().all(|b| b.is_ascii_digit())
-    {
+    if args.as_object().is_none_or(|o| o.len() != 1) || !valid_id(id) {
         return Err(Error::Corrupt);
     }
     let Some(path) = find(root, id)? else {

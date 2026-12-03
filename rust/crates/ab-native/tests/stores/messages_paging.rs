@@ -232,3 +232,105 @@ fn missing_attachment_names_and_unsupported_bodies_keep_readable_metadata() -> F
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn attachment_polls_read_deltas_and_reconcile_storage_changes() -> Fallible<()> {
+    let root = directory("attachment-deltas")?;
+    let writer = fixture(&root, 1)?;
+    writer.execute_batch(
+        "CREATE TABLE attachment(guid TEXT,filename TEXT);
+         CREATE TABLE message_attachment_join(message_id INTEGER,attachment_id INTEGER);
+         INSERT INTO attachment VALUES('download','~/Library/Messages/Attachments/download.txt');
+         WITH RECURSIVE numbers(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM numbers WHERE n<1000)
+         INSERT INTO attachment SELECT 'old-'||n,'' FROM numbers;",
+    )?;
+    let files = root.join("Library/Messages/Attachments");
+    std::fs::create_dir_all(&files)?;
+    let mut reader = Reader::open(&root.join("chat.db"), &root)?;
+    let initial = reader.poll(false)?;
+    assert!(
+        initial
+            .iter()
+            .flat_map(|batch| &batch.observations)
+            .any(|item| {
+                item.native_key == "download" && item.data["blob"]["state"] == "offloaded"
+            })
+    );
+
+    let rows_before = reader.work_counts().0;
+    insert(&writer, 2, 2)?;
+    writer.execute_batch(
+        "INSERT INTO attachment VALUES('new','');
+         INSERT INTO message_attachment_join VALUES(2,1001),(2,2);",
+    )?;
+    let live = reader.poll(false)?;
+    let mut attachments = live
+        .iter()
+        .flat_map(|batch| &batch.observations)
+        .filter(|item| item.collection == "messages.attachment")
+        .map(|item| {
+            (
+                item.native_key.as_str(),
+                item.data["message_id"]["$ref"]["native_key"].as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    attachments.sort_unstable();
+    assert_eq!(
+        attachments,
+        [("new", Some("msg-2")), ("old-2", Some("msg-2"))]
+    );
+    let rows_read = reader.work_counts().0 - rows_before;
+    assert!(rows_read < 50, "incremental poll read {rows_read} rows");
+    assert!(reader.poll(false)?.is_empty());
+
+    std::fs::write(files.join("download.txt"), "downloaded")?;
+    reader.invalidate([("messages.attachment", "download")]);
+    let rows_before = reader.work_counts().0;
+    assert!(
+        reader
+            .poll(false)?
+            .iter()
+            .flat_map(|batch| &batch.observations)
+            .any(|item| {
+                item.native_key == "download" && item.data["blob"]["state"] == "present"
+            })
+    );
+    assert!(reader.work_counts().0 - rows_before < 50);
+
+    reader.invalidate([("messages.attachment", "old-3")]);
+    writer.execute_batch("DELETE FROM attachment WHERE guid='old-3'")?;
+    std::fs::remove_file(files.join("download.txt"))?;
+    for paged in [false, true] {
+        let mut reconciled = if paged {
+            reader.step(true)?
+        } else {
+            reader.poll(true)?
+        };
+        while reader.reconciliation_pending() {
+            reconciled.extend(reader.step(false)?);
+        }
+        assert!(reconciled.iter().any(|batch| batch.complete));
+        let items = reconciled
+            .iter()
+            .flat_map(|batch| &batch.observations)
+            .collect::<Vec<_>>();
+        let state = if paged { "present" } else { "offloaded" };
+        assert!(
+            items.iter().any(|item| {
+                item.native_key == "download" && item.data["blob"]["state"] == state
+            })
+        );
+        assert_eq!(
+            items
+                .iter()
+                .any(|item| item.native_key == "old-3" && item.kind == "absent"),
+            !paged
+        );
+        std::fs::write(files.join("download.txt"), "downloaded")?;
+    }
+    drop(reader);
+    drop(writer);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

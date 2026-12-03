@@ -252,3 +252,50 @@ fn windows_1252_mail_preserves_smart_punctuation() {
         );
     }
 }
+
+#[test]
+fn mail_body_index_serves_cached_paths_and_refreshes_on_misses()
+-> Result<(), Box<dyn std::error::Error>> {
+    use ab_native::{capture::Error, mail_body::read};
+    use serde_json::json;
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    let root = std::env::temp_dir().join(format!(
+        "ab-native-mail-index-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    ));
+    let inbox = root.join("Inbox/Messages");
+    let archive = root.join("Archive/Messages");
+    fs::create_dir_all(&inbox)?;
+    fs::create_dir_all(&archive)?;
+    let first = json!({"message_id":"1"});
+    let second = json!({"message_id":"2"});
+    fs::write(
+        inbox.join("1.emlx"),
+        b"34\nContent-Type: text/plain\n\nOriginal",
+    )?;
+    assert_eq!(read(&first, &root)?["plain_text"], "Original");
+
+    fs::write(
+        archive.join("1.emlx"),
+        b"35\nContent-Type: text/plain\n\nDuplicate",
+    )?;
+    assert_eq!(read(&first, &root)?["plain_text"], "Original");
+    fs::write(
+        inbox.join("2.partial.emlx"),
+        b"30\nContent-Type: text/plain\n\nNew!",
+    )?;
+    assert_eq!(read(&second, &root)?["state"], "partial");
+    assert!(matches!(read(&first, &root), Err(Error::Conflict)));
+
+    fs::remove_file(inbox.join("1.emlx"))?;
+    assert_eq!(read(&first, &root)?["plain_text"], "Duplicate");
+    fs::rename(inbox.join("2.partial.emlx"), archive.join("2.emlx"))?;
+    assert_eq!(read(&second, &root)?["state"], "downloaded");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
