@@ -40,6 +40,20 @@ fn ipc_golden_frames_and_authentication() -> Result {
     Ok(())
 }
 #[test]
+fn frames_reject_duplicate_top_level_keys() {
+    for protocol in [Protocol::Ipc, Protocol::Feed] {
+        assert_eq!(
+            Frame::from_json(protocol, br#"{"t":"Open","\u0074":"Ready"}"#).err(),
+            Some(ErrorCode::Invalid)
+        );
+        assert_eq!(
+            Frame::from_json(protocol, br#"{"t":"Open","extra":1,"extra":2}"#).err(),
+            Some(ErrorCode::Invalid)
+        );
+    }
+}
+
+#[test]
 fn feed_golden_snapshots_batches_and_partial() -> Result {
     let golden = fixture(include_str!("../../../../../contracts/golden/feed.json"))?;
     for raw in golden["frames"].as_array().ok_or("frames")? {

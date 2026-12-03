@@ -177,6 +177,9 @@ pub fn redirect_matches(registered: &str, presented: &str) -> bool {
     if registered == presented {
         return true;
     }
+    if !valid_redirect(presented) {
+        return false;
+    }
     let (Ok(registered), Ok(presented)) = (url::Url::parse(registered), url::Url::parse(presented))
     else {
         return false;
@@ -859,6 +862,16 @@ mod compatibility_tests {
             (
                 "http://localhost/callback",
                 "http://localhost:3118/callback?x=1",
+                false,
+            ),
+            (
+                "http://localhost/callback",
+                "http://localhost:3118/callback#fragment",
+                false,
+            ),
+            (
+                "http://localhost/callback",
+                "http://user:password@localhost:3118/callback",
                 false,
             ),
         ] {

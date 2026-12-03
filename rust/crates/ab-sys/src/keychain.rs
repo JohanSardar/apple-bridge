@@ -35,6 +35,12 @@ mod ffi {
             password: *const c_void,
             item: *mut *mut c_void,
         ) -> i32;
+        pub fn SecKeychainItemModifyAttributesAndData(
+            item: *mut c_void,
+            attributes: *const c_void,
+            length: u32,
+            data: *const c_void,
+        ) -> i32;
         pub fn SecKeychainItemDelete(item: *mut c_void) -> i32;
         pub fn SecKeychainItemFreeContent(attributes: *mut c_void, data: *mut c_void) -> i32;
     }
@@ -110,8 +116,16 @@ mod imp {
                     self.service.as_ptr().cast(),
                     length(&self.account)?,
                     self.account.as_ptr().cast(),
-                    &raw mut size,
-                    &raw mut data,
+                    if want_data {
+                        &raw mut size
+                    } else {
+                        ptr::null_mut()
+                    },
+                    if want_data {
+                        &raw mut data
+                    } else {
+                        ptr::null_mut()
+                    },
                     &raw mut item,
                 )
             };
@@ -162,12 +176,16 @@ mod imp {
         pub fn put(&self, value: &[u8]) -> Result<(), i32> {
             match self.find(false) {
                 Ok((_, item)) => {
-                    // SAFETY: item is a live keychain item.
-                    let code = unsafe { ffi::SecKeychainItemDelete(item.0) };
-                    if code != 0 {
-                        return Err(code);
-                    }
-                    self.add(value)
+                    let length = u32::try_from(value.len()).map_err(|_| -50)?;
+                    let code = unsafe {
+                        ffi::SecKeychainItemModifyAttributesAndData(
+                            item.0,
+                            ptr::null(),
+                            length,
+                            value.as_ptr().cast(),
+                        )
+                    };
+                    if code == 0 { Ok(()) } else { Err(code) }
                 }
                 Err(super::NOT_FOUND) => self.add(value),
                 Err(code) => Err(code),

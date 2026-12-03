@@ -17,6 +17,7 @@ pub struct Authority {
     pub certificate: Vec<u8>,
     pub(crate) key: Vec<u8>,
     pub fingerprint: String,
+    pub(crate) iphone_replays: std::sync::Mutex<crate::iphone::ReplayCache>,
 }
 #[derive(serde::Serialize)]
 struct Delegation<'a> {
@@ -111,6 +112,7 @@ impl Authority {
             fingerprint: fingerprint(&certificate),
             certificate,
             key,
+            iphone_replays: std::sync::Mutex::default(),
         };
         authority.client_tls(&authority.fingerprint)?;
         if authority.home.join("identity-key.pem").exists() {

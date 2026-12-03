@@ -98,7 +98,10 @@ impl Server {
             tokio::select! {
                 _ = stop.changed() => break,
                 result = listener.accept() => {
-                    let (stream, _) = result.map_err(|_| Code::Unavailable)?;
+                    let Ok((stream, _)) = result else {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    };
                     let server = self.clone();
                     let active = active.clone();
                     tasks.spawn(async move { let _ = server.session(stream, active).await; });

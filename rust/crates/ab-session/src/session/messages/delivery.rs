@@ -7,7 +7,13 @@ use crate::{
     session::owned::{Probe, Settled, text},
 };
 use serde_json::{Value, json};
-use std::{thread, time::Instant};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
+
+const APPLE_EVENT_TIMEOUT: f64 = -1712.0;
+const SMS_JOIN_GRACE: Duration = Duration::from_millis(500);
 
 pub(super) fn correlate(part: &Value, route: &Value, rows: &[Value]) -> Value {
     let wanted_chat = text(route, "chat");
@@ -104,6 +110,35 @@ fn outgoing_rows(probe: &dyn Probe, maximum: i64) -> Result<Vec<Value>, String> 
     Ok(answer["rows"].as_array().cloned().unwrap_or_default())
 }
 
+fn observe_send(
+    probe: &dyn Probe,
+    part: &Value,
+    route: &Value,
+    maximum: i64,
+    started: Instant,
+    error: &Value,
+) -> Result<Value, String> {
+    if !matches!(error.as_f64(), None | Some(0.0 | APPLE_EVENT_TIMEOUT)) {
+        return Ok(json!({"disposition": "indeterminate", "reason": "apple_event_error"}));
+    }
+    let sent = Instant::now();
+    loop {
+        let rows = outgoing_rows(probe, maximum)?;
+        let evidence = correlate(part, route, &rows);
+        let may_still_join =
+            evidence["reason"] == "empty_unjoined_sms" && sent.elapsed() < SMS_JOIN_GRACE;
+        if evidence["ambiguous"] == true
+            || (evidence["disposition"] != "indeterminate" && !may_still_join)
+        {
+            return Ok(evidence);
+        }
+        if started.elapsed() >= DISPATCH_DEADLINE {
+            return Ok(json!({"disposition": "indeterminate"}));
+        }
+        thread::sleep(POLL_GAP);
+    }
+}
+
 pub(super) fn write(
     probe: &dyn Probe,
     command_id: &str,
@@ -178,18 +213,7 @@ fn write_send(
             "messages.send_part",
             &json!({"part": part, "route": route, "command_id": command_id, "index": index, "count": parts.len()}),
         )?;
-        let mut evidence = json!({"disposition": "indeterminate"});
-        loop {
-            let rows = outgoing_rows(probe, maximum)?;
-            evidence = correlate(part, &route, &rows);
-            if text(&evidence, "disposition") != "indeterminate" || evidence["ambiguous"] == true {
-                break;
-            }
-            if started.elapsed() >= DISPATCH_DEADLINE {
-                break;
-            }
-            thread::sleep(POLL_GAP);
-        }
+        let evidence = observe_send(probe, part, &route, maximum, started, &sent["error"])?;
         let mut value = evidence.clone();
         value["index"] = json!(index);
         value["kind"] = part["kind"].clone();

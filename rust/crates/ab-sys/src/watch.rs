@@ -73,6 +73,9 @@ impl Watcher {
         }
         // SAFETY: kqueue returned this descriptor and nothing else owns it.
         let queue = unsafe { OwnedFd::from_raw_fd(fd) };
+        if unsafe { libc::fcntl(queue.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
         Ok(Self {
             queue,
             files: HashMap::new(),
@@ -262,14 +265,22 @@ impl Watcher {
             paths(root, true, &mut found);
         }
         let present: HashSet<&Path> = found.iter().map(PathBuf::as_path).collect();
-        let descriptors = &mut self.descriptors;
+        let mut dropped = HashSet::new();
         self.watched.retain(|path, wd| {
             let keep = !path.starts_with(root) || present.contains(path.as_path());
             if !keep {
-                descriptors.remove(wd);
+                dropped.insert(*wd);
             }
             keep
         });
+        for wd in dropped {
+            if let Some((path, _)) = self.watched.iter().find(|(_, watched)| **watched == wd) {
+                self.descriptors.insert(wd, path.clone());
+            } else {
+                self.descriptors.remove(&wd);
+                unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), wd) };
+            }
+        }
         let mut grew = false;
         let mut failure = None;
         for path in found {

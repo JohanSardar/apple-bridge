@@ -434,6 +434,7 @@ mod tests {
         stage: Value,
         policy_used_fails: bool,
         send_delay: Duration,
+        send_error: i64,
         targets: RefCell<BTreeMap<String, Value>>,
         effects: RefCell<Vec<(String, Value)>>,
         reaction_state: Vec<Value>,
@@ -468,6 +469,7 @@ mod tests {
                 stage: json!({"parts": [{"kind": "text", "text": "hello"}]}),
                 policy_used_fails: false,
                 send_delay: Duration::ZERO,
+                send_error: 0,
                 targets: RefCell::new(BTreeMap::new()),
                 effects: RefCell::new(Vec::new()),
                 reaction_state: Vec::new(),
@@ -580,7 +582,7 @@ mod tests {
                 }
                 "messages.send_part" => {
                     thread::sleep(self.send_delay);
-                    json!({"error": 0})
+                    json!({"error": self.send_error})
                 }
                 "messages.mark_policy_used" => {
                     if self.policy_used_fails {
@@ -1275,6 +1277,48 @@ mod tests {
         assert_eq!(
             settle(SEND, &written).unwrap().disposition,
             "locally_observed"
+        );
+    }
+
+    #[test]
+    fn a_timed_out_send_can_be_observed_after_an_empty_unjoined_sms_row() {
+        let mut probe = chat_probe();
+        probe.send_error = -1712;
+        probe.rows.borrow_mut().extend([
+            vec![json!({"guid": "ghost", "service": "SMS", "has_body": false})],
+            vec![row("g1", "chat-1", "hello")],
+        ]);
+        let cmd = direct("hello");
+        let state = prepared(&probe, &cmd);
+        let written = write(&probe, "c1", &cmd["action"], &state).unwrap();
+        assert_eq!(written["disposition"], "locally_observed");
+        assert_eq!(written["native_key"], "g1");
+        assert_eq!(written["parts"][0]["apple_event_error"], -1712);
+        assert_eq!(sent(&probe), 1);
+    }
+
+    #[test]
+    fn an_apple_event_error_stops_dispatch_without_polling_for_evidence() {
+        let mut probe = chat_probe();
+        probe.send_error = -1743;
+        probe.stage["parts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"kind": "attachment", "name": "0-a.txt"}));
+        let cmd = direct("hello");
+        let state = prepared(&probe, &cmd);
+        let written = write(&probe, "c1", &cmd["action"], &state).unwrap();
+        assert_eq!(written["disposition"], "indeterminate");
+        assert_eq!(written["reason"], "apple_event_error");
+        assert_eq!(written["parts"][0]["apple_event_error"], -1743);
+        assert_eq!(written["parts"][1]["disposition"], "not_dispatched");
+        assert_eq!(sent(&probe), 1);
+        assert!(
+            !probe
+                .calls
+                .borrow()
+                .iter()
+                .any(|call| call == "messages.rows_after")
         );
     }
 

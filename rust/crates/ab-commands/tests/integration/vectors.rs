@@ -1,5 +1,69 @@
-use ab_commands::{ActionContext, Command, native_action, validate};
+use ab_commands::{ActionContext, Command, Error, native_action, validate};
 use serde::Deserialize;
+
+#[test]
+fn command_validators_reject_ambiguous_or_incomplete_arguments()
+-> Result<(), Box<dyn std::error::Error>> {
+    let now = "2026-11-02T12:00:00Z".parse()?;
+    for (op, args, expected) in [
+        (
+            "messages.unknown",
+            r#"{"id":"message"}"#,
+            Some("unsupported"),
+        ),
+        ("messages.mark_read", r#"{"id":"message"}"#, None),
+        (
+            "reminders.create",
+            r#"{"list_id":"list","title":"test","due":"2026-11-02","start":"2026-11-02T12:00:00Z"}"#,
+            None,
+        ),
+        (
+            "reminders.create",
+            r#"{"list_id":"list","title":"test","due":"2026-02-29","start":""}"#,
+            Some("invalid"),
+        ),
+        (
+            "reminders.create",
+            r#"{"list_id":"list","title":"test","start":"tomorrow"}"#,
+            Some("invalid"),
+        ),
+        (
+            "reminders.create",
+            r#"{"list_id":"list","title":"test","due":"","start":""}"#,
+            None,
+        ),
+        (
+            "contacts.create",
+            r#"{"birthday":{"month":1,"month":2,"day":3}}"#,
+            Some("invalid"),
+        ),
+        (
+            "contacts.create",
+            r#"{"given_name":"Test","image":null}"#,
+            None,
+        ),
+        (
+            "iphone.alarm.list",
+            r#"{"device_id":"iphone:"}"#,
+            Some("invalid"),
+        ),
+    ] {
+        let command = Command {
+            id: "cmd_vector".into(),
+            op: op.into(),
+            args: serde_json::value::RawValue::from_string(args.into())?,
+            expected_version: 0,
+            wait_ms: 0,
+        };
+        assert_eq!(
+            validate(&command, now).err().map(Error::code),
+            expected,
+            "{op} {args}"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct Vector {
     command: Command,

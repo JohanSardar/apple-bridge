@@ -3,9 +3,12 @@ use crate::{
     gojson::{self, EscapeMode},
 };
 use ab_domain::ErrorCode;
-use serde::Serialize;
+use serde::{
+    Deserialize, Serialize,
+    de::{self, MapAccess, Visitor},
+};
 use serde_json::value::RawValue;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 pub const MAX_FRAME: usize = 256 * 1024;
 pub const MAX_QUERY_FRAME: usize = (1 << 20) + (64 << 10);
@@ -23,13 +26,38 @@ pub struct Frame {
     fields: BTreeMap<String, Box<RawValue>>,
 }
 
+struct FrameFields(BTreeMap<String, Box<RawValue>>);
+
+impl<'de> Deserialize<'de> for FrameFields {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldsVisitor;
+        impl<'de> Visitor<'de> for FieldsVisitor {
+            type Value = FrameFields;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a frame object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<FrameFields, A::Error> {
+                let mut fields = BTreeMap::new();
+                while let Some((key, value)) = map.next_entry()? {
+                    if fields.insert(key, value).is_some() {
+                        return Err(de::Error::custom("duplicate key"));
+                    }
+                }
+                Ok(FrameFields(fields))
+            }
+        }
+        deserializer.deserialize_map(FieldsVisitor)
+    }
+}
+
 impl Frame {
     pub fn from_json(protocol: Protocol, bytes: &[u8]) -> Result<Self, ErrorCode> {
         if bytes.len() > MAX_QUERY_FRAME {
             return Err(ErrorCode::Capacity);
         }
-        let fields: BTreeMap<String, Box<RawValue>> =
-            serde_json::from_slice(bytes).map_err(|_| ErrorCode::Invalid)?;
+        let FrameFields(fields) = serde_json::from_slice(bytes).map_err(|_| ErrorCode::Invalid)?;
         let frame = Self { protocol, fields };
         let kind = frame.kind()?;
         if bytes.len() > MAX_FRAME

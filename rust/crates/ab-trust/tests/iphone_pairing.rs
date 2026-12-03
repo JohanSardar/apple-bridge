@@ -161,6 +161,46 @@ fn a_phone_that_ignores_the_new_fields_still_pairs_and_receives_commands() -> Ch
             .verify_iphone("/v1/iphone/pending", &request)
             .is_ok()
     );
+    assert!(matches!(
+        authority.verify_iphone("/v1/iphone/pending", &request),
+        Err(ab_trust::Error::Unauthorized)
+    ));
+    Ok(())
+}
+
+#[test]
+fn an_iphone_upload_requires_a_fresh_signature_that_has_not_been_used() -> Check {
+    let home = tempfile::tempdir()?;
+    let authority = Authority::open(home.path())?;
+    let paired = pair(&authority)?;
+    let device = paired.device["id"].as_str().ok_or("id")?;
+    let path = "/v1/iphone/capture";
+    let payload = b"synthetic upload";
+    let digest: [u8; 32] = Sha256::digest(payload).into();
+    let length = u64::try_from(payload.len())?;
+    let header = |at| {
+        let message = iphone::upload_message(path, device, at, length, &digest);
+        let signature = STANDARD.encode(paired.signing.sign(&message).to_bytes());
+        format!(
+            "{device}.{at}.{length}.{}.{signature}",
+            STANDARD.encode(digest)
+        )
+    };
+    for boundary in [i64::MIN, i64::MAX] {
+        assert!(matches!(
+            authority.verify_iphone_upload(path, &header(boundary)),
+            Err(ab_trust::Error::Unauthorized)
+        ));
+    }
+    let fresh = header(ab_trust::decision_now().as_second());
+    assert_eq!(
+        authority.verify_iphone_upload(path, &fresh)?,
+        iphone::UploadAuthorization { length, digest }
+    );
+    assert!(matches!(
+        authority.verify_iphone_upload(path, &fresh),
+        Err(ab_trust::Error::Unauthorized)
+    ));
     Ok(())
 }
 
