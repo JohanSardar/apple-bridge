@@ -162,10 +162,7 @@ const SYNONYMS: &[(&str, &[(&str, u32)])] = &[
     ("archiv", &[("mail.move", 14)]),
     ("receipt", &[("mail.search", 14)]),
     ("invoice", &[("mail.search", 14)]),
-    (
-        "inbox",
-        &[("mail", 8), ("bridge.list_records/mail.message", 10)],
-    ),
+    ("inbox", &[("mail", 8)]),
     (
         "screentime",
         &[("screentime.summary", 16), ("screentime", 6)],
@@ -292,12 +289,7 @@ const SYNONYMS: &[(&str, &[(&str, u32)])] = &[
     ("webcam", &[("capture.take_photo", 14)]),
     (
         "unread",
-        &[
-            ("messages", 2),
-            ("messages.list_chats", 9),
-            ("mail", 2),
-            ("bridge.list_records/mail.message", 6),
-        ],
+        &[("messages", 2), ("messages.list_chats", 9), ("mail", 2)],
     ),
 ];
 
@@ -443,8 +435,8 @@ const ACTING: &[&str] = &[
     "archive", "dnd", "webcam",
 ];
 
-fn looking(words: &[String]) -> bool {
-    let acting = words.iter().any(|word| {
+fn acting(words: &[String]) -> bool {
+    words.iter().any(|word| {
         ACTING.iter().any(|a| stem(a) == *word)
             || VERBS.iter().any(|(from, to)| {
                 stem(from) == *word
@@ -453,11 +445,7 @@ fn looking(words: &[String]) -> bool {
                         "create" | "delete" | "complete" | "update" | "send" | "favorite"
                     )
             })
-    });
-    !acting
-        && words
-            .iter()
-            .any(|word| LOOKING.iter().any(|l| stem(l) == *word))
+    })
 }
 
 fn domain_named(words: &[String], domain: &str) -> bool {
@@ -484,7 +472,21 @@ pub(crate) fn find<'a>(
         return (Vec::new(), 0);
     }
     let intent = tokens(query);
-    let reading = looking(&intent);
+    let is_mail = |word: &str| matches!(word, "mail" | "email" | "inbox");
+    let acting = acting(&intent);
+    let browsing_mail = !acting
+        && intent.iter().any(|word| is_mail(word))
+        && (intent
+            .iter()
+            .any(|word| matches!(word.as_str(), "inbox" | "unread" | "recent" | "latest"))
+            || intent
+                .windows(2)
+                .any(|pair| is_mail(&pair[0]) && pair[1] == "from"));
+    let reading = browsing_mail
+        || !acting
+            && intent
+                .iter()
+                .any(|word| LOOKING.iter().any(|term| stem(term) == *word));
     let email_request = !reading
         && (intent.first().is_some_and(|word| word == "email")
             || intent.iter().any(|word| word == "writ")
@@ -507,7 +509,9 @@ pub(crate) fn find<'a>(
                 &operation.summary,
                 about(&operation.domain),
             );
-            let points = points + u32::from(email_request && operation.public == "mail.send") * 10;
+            let points = points
+                + u32::from(email_request && operation.public == "mail.send") * 10
+                + u32::from(browsing_mail && operation.public == "mail.list") * 15;
             (points > 0).then(|| {
                 (
                     points,

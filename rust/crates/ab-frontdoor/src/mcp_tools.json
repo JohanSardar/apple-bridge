@@ -843,12 +843,12 @@
         "limit": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 30,
-          "description": "Default 20."
+          "maximum": 20,
+          "description": "Default 8."
         },
         "places": {
           "type": "boolean",
-          "description": "Instead list places photos were taken, with dates, counts and an asset_id each."
+          "description": "List places with dates, counts, asset_id and any available lat/lon."
         }
       }
     },

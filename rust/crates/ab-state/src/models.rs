@@ -276,6 +276,7 @@ impl<Role> State<Role> {
             }
             "health.summary" => super::specialized::health(&tx, visibility, query)?,
             "calendar.range" => super::specialized::calendar(&tx, visibility, query)?,
+            "mail.list" => super::mail::list(&tx, visibility, query)?,
             "notes.list" => super::notes::list(&tx, visibility, query)?,
             "contacts.lookup" => super::specialized::lookup(&tx, visibility, query)?,
             "contacts.list" => super::specialized::contacts(&tx, visibility, query)?,

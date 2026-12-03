@@ -125,7 +125,7 @@ pub(super) fn search(db: &Connection, visibility: &Visibility, query: &Value) ->
     if !visible(visibility, "messages") {
         return Ok(out);
     }
-    let mut sql="SELECT m.payload FROM msg_by_chat m JOIN records c ON c.collection='messages.chat' AND c.id=m.chat_id WHERE c.deleted=0 AND coalesce(json_extract(c.payload,'$.data.filter'),'')!='spam' AND coalesce(json_extract(c.payload,'$.data.is_spam'),0)=0 AND coalesce(json_extract(c.payload,'$.data.is_archived'),0)=0 AND json_extract(c.payload,'$.data.deleted_at') IS NULL AND json_extract(m.payload,'$.data.deleted_at') IS NULL AND json_extract(m.payload,'$.data.retracted_at') IS NULL AND coalesce(json_extract(m.payload,'$.data.is_spam'),0)=0".to_owned();
+    let mut sql="SELECT m.payload FROM msg_by_chat m CROSS JOIN records c ON c.collection='messages.chat' AND c.id=m.chat_id WHERE c.deleted=0 AND coalesce(json_extract(c.payload,'$.data.filter'),'')!='spam' AND coalesce(json_extract(c.payload,'$.data.is_spam'),0)=0 AND coalesce(json_extract(c.payload,'$.data.is_archived'),0)=0 AND json_extract(c.payload,'$.data.deleted_at') IS NULL AND json_extract(m.payload,'$.data.deleted_at') IS NULL AND json_extract(m.payload,'$.data.retracted_at') IS NULL AND coalesce(json_extract(m.payload,'$.data.is_spam'),0)=0".to_owned();
     let mut args = Vec::new();
     if !txt.is_empty() {
         let terms = txt
@@ -137,7 +137,7 @@ pub(super) fn search(db: &Connection, visibility: &Visibility, query: &Value) ->
         if terms.is_empty() {
             return Ok(out);
         }
-        sql.push_str(" AND (m.id IN (SELECT id FROM records_fts WHERE collection='messages.message' AND records_fts MATCH ?) OR m.id IN (SELECT a.message_id FROM attachment_by_message a JOIN records_fts ON records_fts.collection='messages.attachment' AND records_fts.id=a.id WHERE records_fts MATCH ? AND coalesce(json_extract(a.payload,'$.data.hidden'),0)=0))");
+        sql.push_str(" AND m.id IN (SELECT id FROM records_fts WHERE collection='messages.message' AND records_fts MATCH ? UNION ALL SELECT a.message_id FROM attachment_by_message a JOIN records_fts ON records_fts.collection='messages.attachment' AND records_fts.id=a.id WHERE records_fts MATCH ? AND coalesce(json_extract(a.payload,'$.data.hidden'),0)=0)");
         args.extend([text(&terms), text(&terms)]);
     }
     if !h.is_empty() {
@@ -170,8 +170,8 @@ pub(super) fn search(db: &Connection, visibility: &Visibility, query: &Value) ->
         _ => {}
     }
     if !s(query, "after").is_empty() {
-        sql.push_str(" AND (m.sent_at<? OR (m.sent_at=? AND m.id>?))");
-        args.extend([text(&at), text(&at), text(&id)]);
+        sql.push_str(" AND m.sent_at<=? AND (m.sent_at<? OR (m.sent_at=? AND m.id>?))");
+        args.extend([text(&at), text(&at), text(&at), text(&id)]);
     }
     sql.push_str(" ORDER BY m.sent_at DESC,m.id LIMIT ?");
     args.push(Sql::Integer(

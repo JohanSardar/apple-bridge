@@ -63,11 +63,11 @@ impl<Role> State<Role> {
         if !status.is_object() {
             return Err(crate::ErrorCode::Invalid.into());
         }
-        self.replica_status = Some(status);
+        self.replica_status = Some(std::sync::Arc::new(status));
         Ok(())
     }
     pub(crate) fn project_replica_status(&self, visibility: &Visibility) -> Result<Option<Value>> {
-        let Some(mut status) = self.replica_status.clone() else {
+        let Some(mut status) = self.replica_status.as_deref().cloned() else {
             return Ok(None);
         };
         let mut allowed = std::collections::HashSet::new();

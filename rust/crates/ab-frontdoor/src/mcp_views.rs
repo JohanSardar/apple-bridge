@@ -1,6 +1,6 @@
 use crate::{
     mcp_answer::{self, DEFAULT_ITEMS, Window, page, paged, short},
-    mcp_check::{Problem, mac_zone},
+    mcp_check::{Problem, from_error, mac_zone},
     mcp_facade::{Call, Step, compact, flag, text},
 };
 use ab_catalog::AgentOperation;
@@ -71,7 +71,107 @@ fn due_day(data: &Value, zone: &jiff::tz::TimeZone) -> Option<jiff::civil::Date>
         .map(|at| at.to_zoned(zone.clone()).date())
 }
 
+fn mail_bound(raw: &str, zone: &jiff::tz::TimeZone) -> Option<jiff::Timestamp> {
+    if let Ok(timestamp) = raw.parse() {
+        return Some(timestamp);
+    }
+    let local = if raw.len() == 10 {
+        raw.parse::<jiff::civil::Date>().ok()?.at(0, 0, 0, 0)
+    } else {
+        raw.parse::<jiff::civil::DateTime>().ok()?
+    };
+    local
+        .to_zoned(zone.clone())
+        .ok()
+        .map(|zoned| zoned.timestamp())
+}
+
 impl Call<'_> {
+    pub(crate) async fn mail_list(
+        &self,
+        operation: &AgentOperation,
+        input: &Map<String, Value>,
+        mut arguments: Map<String, Value>,
+    ) -> Step<Value> {
+        let zone = jiff::tz::TimeZone::get(&mac_zone()).unwrap_or(jiff::tz::TimeZone::UTC);
+        let mut bounds = [None; 2];
+        for (key, bound) in ["since", "until"].into_iter().zip(&mut bounds) {
+            if let Some(raw) = arguments.get(key).and_then(Value::as_str) {
+                let timestamp = mail_bound(raw.trim(), &zone).ok_or_else(|| {
+                    Problem::new("invalid", "give a date or timestamp")
+                        .operation(&operation.public)
+                        .field(key)
+                        .expected(json!("YYYY-MM-DD or an RFC 3339 timestamp"))
+                })?;
+                arguments.insert(key.into(), json!(format!("{timestamp:.9}")));
+                *bound = Some(timestamp);
+            }
+        }
+        if let [Some(since), Some(until)] = bounds
+            && since >= until
+        {
+            return Err(Problem::new("invalid", "until must be after since")
+                .operation(&operation.public)
+                .field("until"));
+        }
+        let status = self
+            .invoke(self.operation("sources.status")?, &json!({}))
+            .await?;
+        if let Some(problem) = crate::mcp_facade::source_problem(&status, "mail") {
+            return Err(problem.operation(&operation.public));
+        }
+        let offset = input
+            .get("offset")
+            .or_else(|| arguments.get("offset"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        arguments.insert("offset".into(), json!(offset));
+        let result = self
+            .frontdoor
+            .service
+            .list_mail(self.principal, &Value::Object(arguments))
+            .map_err(|error| from_error(&error, Some(operation), self.principal))?;
+        let mut items = result["items"]
+            .as_array()
+            .cloned()
+            .ok_or_else(|| Problem::new("corrupt", "mail returned no items"))?;
+        let total = result["total"]
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or_else(|| Problem::new("corrupt", "mail returned no count"))?;
+        for item in &mut items {
+            if let Some(date) = item["date"]
+                .as_str()
+                .and_then(|date| date.parse::<jiff::Timestamp>().ok())
+            {
+                item["date"] = json!(date.to_string());
+                item["received_at_local"] = json!(
+                    date.to_zoned(zone.clone())
+                        .strftime("%Y-%m-%dT%H:%M:%S%:z")
+                        .to_string()
+                );
+            }
+            if let Some(fields) = input.get("fields").and_then(Value::as_array)
+                && let Some(card) = item.as_object_mut()
+            {
+                card.retain(|key, _| key == "id" || fields.iter().any(|field| field == key));
+            }
+            *item = mcp_answer::list_item(item);
+        }
+        let end = offset.saturating_add(items.len() as u64);
+        let next = (end < total as u64).then(|| json!({"offset":end}));
+        let mut page = mcp_answer::cursor_page(
+            items.len(),
+            next,
+            Some(total),
+            "Filter by unread, mailbox, from, since or until.",
+        );
+        if offset > 0 {
+            page["offset"] = json!(offset);
+        }
+        Ok(json!({"items":items,"page":page}))
+    }
+
     pub(crate) fn check_view(operation: &AgentOperation, input: &Map<String, Value>) -> Step<()> {
         let Some(view) = input.get("view") else {
             return Ok(());

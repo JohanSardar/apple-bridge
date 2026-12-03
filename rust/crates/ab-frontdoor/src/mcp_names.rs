@@ -1,5 +1,6 @@
 pub(crate) const NOTES_SEARCH: &str = "notes.search";
 pub(crate) const NOTES_GET: &str = "notes.get";
+pub(crate) const MAIL_LIST: &str = "mail.list";
 pub(crate) const MAIL_SEARCH: &str = "mail.search";
 
 pub(crate) const RENAMED: &[(&str, &str)] = &[

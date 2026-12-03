@@ -1,7 +1,11 @@
 use crate::{Code, Command, Cursor, Error, Identity, Principal, ReadQuery, ReadStore, Visibility};
 use serde::Serialize;
 use serde_json::value::RawValue;
-use std::sync::{Arc, Mutex};
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    sync::{Arc, Mutex},
+};
 #[derive(Debug)]
 pub struct StateReads<Role = ab_state::Replica>(
     pub Arc<Mutex<ab_state::State<Role>>>,
@@ -18,6 +22,18 @@ fn state_error(error: &ab_state::Error) -> Error {
     }
     Code::Unavailable.into()
 }
+fn state_read_query(query: &ReadQuery) -> ab_state::ReadQuery {
+    ab_state::ReadQuery {
+        collection: query.collection.clone(),
+        id: query.id.clone(),
+        text: query.text.clone(),
+        after: query.after.clone(),
+        include_deleted: query.include_deleted,
+        include_aliases: query.include_aliases,
+        limit: query.limit,
+    }
+}
+
 fn raw<T: Serialize>(value: &T) -> Result<Box<RawValue>, Error> {
     serde_json::value::to_raw_value(value).map_err(|_| Code::Corrupt.into())
 }
@@ -99,7 +115,7 @@ impl<Role: std::fmt::Debug + Send + Sync> ReadStore for StateReads<Role> {
         principal: &'a Principal,
         id: &'a str,
         digest: &'a str,
-    ) -> crate::Task<'a, Vec<u8>> {
+    ) -> crate::Task<'a, File> {
         Box::pin(async move {
             self.query_blob_size(principal, id, digest)?;
             let record: ab_trust::domain::Record = serde_json::from_value(serde_json::json!({"collection":"system.command","id":id,"source":"system","version":1,"observed_at":"0001-01-01T00:00:00Z","deleted":false,"coverage":{"fields":"","missing":null},"data":{"digest":digest}})).map_err(|_| Code::Corrupt)?;
@@ -114,47 +130,36 @@ impl<Role: std::fmt::Debug + Send + Sync> ReadStore for StateReads<Role> {
             .map_err(|_| Code::Corrupt)?;
             let digest =
                 ab_blobs::Digest::try_from(digest.to_owned()).map_err(|_| Code::Invalid)?;
-            let file = self
-                .1
+            self.1
                 .lock()
                 .await
                 .open_authorized(&grant, &digest)
-                .map_err(|_| Code::NotFound)?;
-            tokio::task::spawn_blocking(move || {
-                use std::io::Read;
-                let mut bytes = Vec::new();
-                file.take(64 << 20)
-                    .read_to_end(&mut bytes)
-                    .map_err(|_| Code::Unavailable)?;
-                Ok(bytes)
-            })
-            .await
-            .map_err(|_| Code::Unavailable)?
+                .map_err(|_| Code::NotFound.into())
         })
     }
-    fn cache_blob<'a>(&'a self, digest: &'a str, bytes: Vec<u8>) -> crate::Task<'a, Vec<u8>> {
+    fn cache_blob<'a>(&'a self, digest: &'a str, mut file: File, size: u64) -> crate::Task<'a, ()> {
         Box::pin(async move {
             let digest =
                 ab_blobs::Digest::try_from(digest.to_owned()).map_err(|_| Code::Invalid)?;
             let mut store = self.1.clone().lock_owned().await;
             tokio::task::spawn_blocking(move || {
-                if let Some(mut offset) = store
-                    .begin(
-                        &digest,
-                        u64::try_from(bytes.len()).map_err(|_| Code::Invalid)?,
-                    )
-                    .map_err(|_| Code::Capacity)?
-                {
-                    let start = usize::try_from(offset).map_err(|_| Code::Corrupt)?;
-                    for chunk in bytes.get(start..).ok_or(Code::Corrupt)?.chunks(1 << 20) {
+                if let Some(mut offset) = store.begin(&digest, size).map_err(|_| Code::Capacity)? {
+                    file.seek(SeekFrom::Start(offset))
+                        .map_err(|_| Code::Unavailable)?;
+                    let mut chunk = vec![0; 1 << 20];
+                    while offset < size {
+                        let length = usize::try_from((size - offset).min(chunk.len() as u64))
+                            .map_err(|_| Code::Corrupt)?;
+                        let bytes = &mut chunk[..length];
+                        file.read_exact(bytes).map_err(|_| Code::Unavailable)?;
                         store
-                            .chunk(&digest, offset, chunk)
+                            .chunk(&digest, offset, bytes)
                             .map_err(|_| Code::Unavailable)?;
-                        offset += u64::try_from(chunk.len()).map_err(|_| Code::Corrupt)?;
+                        offset += length as u64;
                     }
                     store.finish(&digest).map_err(|_| Code::Corrupt)?;
                 }
-                Ok(bytes)
+                Ok(())
             })
             .await
             .map_err(|_| Code::Unavailable)?
@@ -195,7 +200,7 @@ impl<Role: std::fmt::Debug + Send + Sync> ReadStore for StateReads<Role> {
         visible: &'a Visibility,
         record_id: &'a str,
         digest: &'a str,
-    ) -> crate::Task<'a, Vec<u8>> {
+    ) -> crate::Task<'a, File> {
         Box::pin(async move {
             let grant = {
                 let state = self.0.lock().map_err(|_| Code::Unavailable)?;
@@ -234,25 +239,14 @@ impl<Role: std::fmt::Debug + Send + Sync> ReadStore for StateReads<Role> {
             };
             let digest =
                 ab_blobs::Digest::try_from(digest.to_owned()).map_err(|_| Code::Invalid)?;
-            let file = self
-                .1
+            self.1
                 .lock()
                 .await
                 .open_authorized(&grant, &digest)
                 .map_err(|error| match error {
-                    ab_blobs::Error::Unauthorized => Code::Unauthorized,
-                    _ => Code::Unavailable,
-                })?;
-            tokio::task::spawn_blocking(move || {
-                use std::io::Read;
-                let mut bytes = Vec::new();
-                let mut file = file;
-                file.read_to_end(&mut bytes)
-                    .map_err(|_| Code::Unavailable)?;
-                Ok(bytes)
-            })
-            .await
-            .map_err(|_| Code::Unavailable)?
+                    ab_blobs::Error::Unauthorized => Code::Unauthorized.into(),
+                    _ => Code::Unavailable.into(),
+                })
         })
     }
     fn head(&self) -> Result<Cursor, Error> {
@@ -266,17 +260,19 @@ impl<Role: std::fmt::Debug + Send + Sync> ReadStore for StateReads<Role> {
     }
     fn read(&self, visible: &Visibility, query: &ReadQuery) -> Result<Box<RawValue>, Error> {
         let state = self.0.lock().map_err(|_| Error::from(Code::Unavailable))?;
-        let query = ab_state::ReadQuery {
-            collection: query.collection.clone(),
-            id: query.id.clone(),
-            text: query.text.clone(),
-            after: query.after.clone(),
-            include_deleted: query.include_deleted,
-            include_aliases: query.include_aliases,
-            limit: query.limit,
-        };
         raw(&state
-            .read(&visibility(visible), &query)
+            .read(&visibility(visible), &state_read_query(query))
+            .map_err(|error| state_error(&error))?)
+    }
+    fn search(&self, visible: &Visibility, query: &ReadQuery) -> Result<Box<RawValue>, Error> {
+        let reader = self
+            .0
+            .lock()
+            .map_err(|_| Code::Unavailable)?
+            .search_reader()
+            .map_err(|error| state_error(&error))?;
+        raw(&reader
+            .read(&visibility(visible), &state_read_query(query))
             .map_err(|error| state_error(&error))?)
     }
     fn read_model(
@@ -289,6 +285,9 @@ impl<Role: std::fmt::Debug + Send + Sync> ReadStore for StateReads<Role> {
         let mut result = state
             .read_model(&visibility(visible), name, query)
             .map_err(|error| state_error(&error))?;
+        if name == "mail.list" {
+            return raw(&result);
+        }
         if result["replica"].is_object() {
             result["replica"]["cursor"] =
                 serde_json::to_value(state.head().map_err(|e| state_error(&e))?)

@@ -741,6 +741,12 @@ impl Call<'_> {
                 .map(str::to_owned)
                 .collect()
         });
+        if operation.name == crate::mcp_names::MAIL_LIST {
+            return self
+                .mail_list(operation, input, arguments)
+                .await
+                .map(|value| Outcome::ok(value).named(crate::mcp_names::MAIL_LIST));
+        }
         if operation.name == USAGE_SUMMARY {
             return self
                 .usage_summary(&arguments)
@@ -1389,6 +1395,7 @@ impl Call<'_> {
     }
 
     async fn blob_read(&self, arguments: &Map<String, Value>) -> Step<Value> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
         let digest = arguments
             .get("digest")
             .and_then(Value::as_str)
@@ -1403,28 +1410,40 @@ impl Call<'_> {
                     .field("record_id")
                     .hint("Use the query_id or record_id that came with the digest.")
             })?;
-        let bytes = crate::blobs::blob_bytes(self.frontdoor, self.principal, record, digest)
-            .await
-            .map_err(|error| from_error(&error, self.registry.find(BLOB_READ), self.principal))?;
-        let offset = usize::try_from(arguments.get("offset").and_then(Value::as_u64).unwrap_or(0))
-            .unwrap_or(usize::MAX);
-        let length = usize::try_from(
-            arguments
-                .get("length")
-                .and_then(Value::as_u64)
-                .unwrap_or(524_288),
-        )
-        .unwrap_or(524_288)
-        .min(524_288);
-        let start = offset.min(bytes.len());
-        let end = start.saturating_add(length).min(bytes.len());
+        let from_blob_error = |error: &ab_operations::Error| {
+            from_error(error, self.registry.find(BLOB_READ), self.principal)
+        };
+        let (mut file, size) =
+            crate::blobs::open_blob(self.frontdoor, self.principal, record, digest)
+                .await
+                .map_err(|error| from_blob_error(&error))?;
+        let start = arguments
+            .get("offset")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(size);
+        let length = arguments
+            .get("length")
+            .and_then(Value::as_u64)
+            .unwrap_or(524_288)
+            .min(524_288)
+            .min(size - start);
+        let mut bytes =
+            vec![0; usize::try_from(length).map_err(|_| from_blob_error(&Code::Invalid.into()))?];
+        if !bytes.is_empty() {
+            let read_error = |_| from_blob_error(&Code::Unavailable.into());
+            file.seek(std::io::SeekFrom::Start(start))
+                .await
+                .map_err(read_error)?;
+            file.read_exact(&mut bytes).await.map_err(read_error)?;
+        }
         Ok(json!({
             "digest": digest,
-            "size": bytes.len(),
+            "size": size,
             "offset": start,
-            "length": end - start,
-            "done": end == bytes.len(),
-            "data_base64": STANDARD.encode(&bytes[start..end]),
+            "length": length,
+            "done": start + length == size,
+            "data_base64": STANDARD.encode(bytes),
         }))
     }
 

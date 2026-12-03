@@ -715,6 +715,7 @@ impl Call<'_> {
         }
         let search = self.operation("search")?;
         let mut hidden: Vec<String> = Vec::new();
+        let mut searches = Vec::new();
         for collection in &collections {
             let source = source_of(collection);
             if !want(collection) || (QUIET.contains(&source) && !explicit(collection)) {
@@ -742,7 +743,12 @@ impl Call<'_> {
             if let Some(after) = after {
                 arguments["after"] = json!(after);
             }
-            match self.invoke(search, &arguments).await {
+            searches.push(async move { (collection, self.invoke(search, &arguments).await) });
+        }
+        let mut searches = futures_util::stream::iter(searches).buffered(8);
+        while let Some((collection, found)) = searches.next().await {
+            let source = source_of(collection);
+            match found {
                 Ok(found) => {
                     let records = found["records"].as_array().cloned().unwrap_or_default();
                     if let Some(next) = found["next"].as_str().filter(|n| !n.is_empty()) {
@@ -1338,7 +1344,7 @@ impl Call<'_> {
         let limit = input
             .get("limit")
             .and_then(Value::as_u64)
-            .unwrap_or(20)
+            .unwrap_or(8)
             .clamp(1, crate::mcp_registry::PHOTOS_FIND_MAX);
         let mut filters = input.clone();
         filters.remove("places");
