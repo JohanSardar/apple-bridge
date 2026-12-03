@@ -15,6 +15,7 @@ func fitsNativeFrame(_ result: JSON) throws -> JSON {
     return result
 }
 
+@concurrent
 func photoPreview(_ args: JSON) async throws -> JSON {
     try fields(args, ["asset_id", "max_px", "network_access", "include_hidden"])
     let size = try integer(args, "max_px", default: 512, maximum: 1536, minimum: 64)
@@ -33,6 +34,7 @@ func photoPreview(_ args: JSON) async throws -> JSON {
     return try fitsNativeFrame(.object(result))
 }
 
+@concurrent
 func photoContactSheet(_ args: JSON) async throws -> JSON {
     try fields(args, ["asset_ids", "columns", "cell_px", "network_access", "include_hidden"])
     guard case .array(let ids) = args["asset_ids"], !ids.isEmpty, ids.count <= 30 else { throw SourceFailure.invalid }
@@ -52,27 +54,44 @@ func photoContactSheet(_ args: JSON) async throws -> JSON {
     let canvas = try drawingContext(width: width, height: height)
     canvas.setFillColor(CGColor(gray: 0.12, alpha: 1))
     canvas.fill(CGRect(x: 0, y: 0, width: width, height: height))
-    var cells: [JSON] = []
-    for (index, photo) in photos.enumerated() {
-        try Task.checkCancellation()
-        let column = index % columns
-        let row = index / columns
-        let frame = CGRect(x: gap + column * (cell + gap), y: height - (row + 1) * (cell + gap), width: cell, height: cell)
-        var available = true
-        do {
-            let image = try await renderedImage(photo, longestSide: cell, network: network)
-            let scale = min(Double(cell) / Double(image.width), Double(cell) / Double(image.height), 1)
-            let drawn = CGSize(width: Double(image.width) * scale, height: Double(image.height) * scale)
-            canvas.draw(image, in: CGRect(x: frame.midX - drawn.width / 2, y: frame.midY - drawn.height / 2, width: drawn.width, height: drawn.height))
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            available = false
-            canvas.setFillColor(CGColor(gray: 0.25, alpha: 1))
-            canvas.fill(frame)
+    var cells = [JSON](repeating: .null, count: photos.count)
+    try await withThrowingTaskGroup(of: (Int, CGImage?).self) { group in
+        func submit(_ index: Int) {
+            let photo = photos[index]
+            group.addTask {
+                do {
+                    return (index, try await renderedImage(photo, longestSide: cell, network: network))
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    return (index, nil)
+                }
+            }
         }
-        drawLabel(String(index + 1), in: canvas, at: frame, cell: cell)
-        cells.append(.object(["number": .number(Double(index + 1)), "asset_id": .string(photo.localIdentifier), "type": .string(mediaTypeName(photo)), "created_at": photo.creationDate.map { .string(timestamp($0)) } ?? .null, "rendered": .bool(available)]))
+        let parallelism = min(4, photos.count)
+        for index in 0..<parallelism { submit(index) }
+        var next = parallelism
+        while let (index, image) = try await group.next() {
+            try Task.checkCancellation()
+            if next < photos.count {
+                submit(next)
+                next += 1
+            }
+            let photo = photos[index]
+            let column = index % columns
+            let row = index / columns
+            let frame = CGRect(x: gap + column * (cell + gap), y: height - (row + 1) * (cell + gap), width: cell, height: cell)
+            if let image {
+                let scale = min(Double(cell) / Double(image.width), Double(cell) / Double(image.height), 1)
+                let drawn = CGSize(width: Double(image.width) * scale, height: Double(image.height) * scale)
+                canvas.draw(image, in: CGRect(x: frame.midX - drawn.width / 2, y: frame.midY - drawn.height / 2, width: drawn.width, height: drawn.height))
+            } else {
+                canvas.setFillColor(CGColor(gray: 0.25, alpha: 1))
+                canvas.fill(frame)
+            }
+            drawLabel(String(index + 1), in: canvas, at: frame, cell: cell)
+            cells[index] = .object(["number": .number(Double(index + 1)), "asset_id": .string(photo.localIdentifier), "type": .string(mediaTypeName(photo)), "created_at": photo.creationDate.map { .string(timestamp($0)) } ?? .null, "rendered": .bool(image != nil)])
+        }
     }
     guard let sheet = canvas.makeImage() else { throw SourceFailure.unavailable }
     var result = try encodedImage(sheet).object

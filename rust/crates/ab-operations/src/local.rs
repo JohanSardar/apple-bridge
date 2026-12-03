@@ -92,13 +92,9 @@ impl LocalGateway {
         self.stopping.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn lock(&self, key: String) -> Result<Arc<AsyncMutex<()>>, Error> {
-        Ok(self
-            .locks
-            .lock()
-            .map_err(|_| Code::Unavailable)?
-            .entry(key)
-            .or_default()
-            .clone())
+        let mut locks = self.locks.lock().map_err(|_| Code::Unavailable)?;
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        Ok(locks.entry(key).or_default().clone())
     }
     fn authorize(&self, principal: &Principal, op: &str) -> Result<Principal, Error> {
         let current = self.identity.current(principal)?;
@@ -126,19 +122,36 @@ impl LocalGateway {
         }
         self.state.transition(Some(from), record)
     }
-    fn expire(&self, record: CommandRecord) -> Result<CommandRecord, Error> {
-        if record.state == State::AwaitingApproval
-            && timestamp(&record.expires_at)? <= self.clock.now()
-        {
-            self.transition(
+    fn fail_before_dispatch(
+        &self,
+        record: CommandRecord,
+        error: Error,
+    ) -> Result<CommandRecord, Error> {
+        if error.code == Code::Expired {
+            return self.transition(
                 record,
                 State::Expired,
                 Some(Disposition::Expired),
                 None,
                 None,
-            )
-        } else {
-            Ok(record)
+            );
+        }
+        self.transition(
+            record,
+            State::Rejected,
+            Some(Disposition::RejectedBeforeDispatch),
+            None,
+            Some(error),
+        )
+    }
+    fn expire(&self, record: CommandRecord) -> Result<CommandRecord, Error> {
+        if record.state != State::AwaitingApproval {
+            return Ok(record);
+        }
+        match timestamp(&record.expires_at) {
+            Ok(expires_at) if expires_at > self.clock.now() => Ok(record),
+            Ok(_) => self.fail_before_dispatch(record, Code::Expired.into()),
+            Err(error) => self.fail_before_dispatch(record, error),
         }
     }
 }

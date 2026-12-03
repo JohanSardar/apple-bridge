@@ -126,12 +126,7 @@ fn build_openapi(descriptors: &[OperationDescriptor]) -> Value {
             name
         };
         let mut input = descriptor.input.clone();
-        let required_field = match descriptor.name.as_str() {
-            "commands.status" => Some("command_id"),
-            "records.get" => Some("id"),
-            _ => None,
-        };
-        if let Some(field) = required_field
+        if let Some(field) = required_id(&descriptor.name)
             && input["properties"].get(field).is_some()
             && let Some(required) = input.get_mut("required").and_then(Value::as_array_mut)
             && !required.iter().any(|value| value == field)
@@ -241,4 +236,12 @@ fn json_response(description: &str, schema: &str) -> Value {
             "schema": {"$ref": format!("#/components/schemas/{schema}")}
         }}
     })
+}
+
+fn required_id(operation: &str) -> Option<&'static str> {
+    match operation {
+        "commands.status" => Some("command_id"),
+        "records.get" => Some("id"),
+        _ => None,
+    }
 }

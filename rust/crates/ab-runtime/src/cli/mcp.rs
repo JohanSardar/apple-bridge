@@ -162,7 +162,7 @@ impl Bridge {
         if let Access::Allowed(token) = self.current() {
             match self.forward(message, &token).await {
                 Reply::Forwarded(Some(reply)) => return reply,
-                Reply::Unauthorized => self.forget(),
+                Reply::Unauthorized => self.forget(&token),
                 Reply::Unreachable | Reply::Forwarded(None) | Reply::Problem(_) => {}
             }
         }
@@ -177,17 +177,19 @@ impl Bridge {
     }
 
     async fn list_other(&self, message: &Value, method: &str) -> Value {
-        if let Access::Allowed(token) = self.current()
-            && let Reply::Forwarded(Some(reply)) = self.forward(message, &token).await
-        {
-            return reply;
+        if let Access::Allowed(token) = self.current() {
+            match self.forward(message, &token).await {
+                Reply::Forwarded(Some(reply)) => return reply,
+                Reply::Unauthorized => self.forget(&token),
+                Reply::Unreachable | Reply::Forwarded(None) | Reply::Problem(_) => {}
+            }
         }
-        let field = match method {
-            "resources/list" => "resources",
-            "resources/templates/list" => "resourceTemplates",
-            _ => "prompts",
+        let result = match method {
+            "resources/list" => guide_resources(),
+            "resources/templates/list" => json!({"resourceTemplates": []}),
+            _ => json!({"prompts": []}),
         };
-        json!({"jsonrpc":"2.0","id":message["id"],"result":{ field: [] }})
+        json!({"jsonrpc":"2.0","id":message["id"],"result":result})
     }
 
     async fn call(self: &Arc<Self>, message: &Value, method: &str) -> Value {
@@ -201,7 +203,7 @@ impl Bridge {
                 Reply::Forwarded(None) => {
                     return json!({"jsonrpc":"2.0","id":message["id"],"result":{}});
                 }
-                Reply::Unauthorized => self.forget(),
+                Reply::Unauthorized => self.forget(&token),
                 Reply::Unreachable => return refusal(message, method, NOT_RUNNING),
                 Reply::Problem(text) => return refusal(message, method, &text),
             }
@@ -214,25 +216,25 @@ impl Bridge {
     }
 
     async fn allowed(self: &Arc<Self>) -> Result<String, &'static str> {
-        if matches!(self.current(), Access::Unasked | Access::Unreachable(_)) {
-            self.ask();
-        }
         let mut changes = self.access.subscribe();
-        let settled = tokio::time::timeout(
-            CALL_WAIT,
-            changes.wait_for(|access| !matches!(access, Access::Waiting | Access::Unasked)),
-        )
-        .await;
-        match settled {
-            Err(_) => Err(WAITING),
-            Ok(Err(_)) => Err(NOT_RUNNING),
-            Ok(Ok(access)) => match access.clone() {
-                Access::Allowed(token) => Ok(token),
-                Access::Denied => Err(DENIED),
-                Access::Unreachable(text) => Err(text),
-                Access::Waiting | Access::Unasked => Err(WAITING),
-            },
-        }
+        tokio::time::timeout(CALL_WAIT, async {
+            loop {
+                self.ask();
+                let access = changes
+                    .wait_for(|access| *access != Access::Waiting)
+                    .await
+                    .map_err(|_| NOT_RUNNING)?
+                    .clone();
+                match access {
+                    Access::Allowed(token) => return Ok(token),
+                    Access::Denied => return Err(DENIED),
+                    Access::Unreachable(text) => return Err(text),
+                    Access::Unasked | Access::Waiting => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or(Err(WAITING))
     }
 
     fn ask(self: &Arc<Self>) {
@@ -310,7 +312,7 @@ impl Bridge {
         loop {
             tokio::time::sleep(POLL).await;
             let Ok(answer) = crate::connector::agent_answer(&self.home, id, secret).await else {
-                return Access::Unasked;
+                return Access::Unreachable(NO_PANEL);
             };
             match answer["state"].as_str() {
                 Some("allowed") => {
@@ -335,11 +337,15 @@ impl Bridge {
             return;
         };
         let probe = json!({"jsonrpc":"2.0","id":"bridge-tools","method":"tools/list"});
-        if let Reply::Forwarded(Some(reply)) = self.forward(&probe, &token).await
-            && reply["result"]["tools"].as_array() != Some(&previewed)
-        {
-            self.send(&json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}))
-                .await;
+        match self.forward(&probe, &token).await {
+            Reply::Forwarded(Some(reply))
+                if reply["result"]["tools"].as_array() != Some(&previewed) =>
+            {
+                self.send(&json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}))
+                    .await;
+            }
+            Reply::Unauthorized => self.forget(&token),
+            _ => {}
         }
     }
 
@@ -367,16 +373,9 @@ impl Bridge {
             .body(message.to_string())
             .send()
             .await;
-        let response = match sent {
-            Ok(response) => response,
-            Err(error) => {
-                if error.is_connect()
-                    && let Ok(mut slot) = self.address.lock()
-                {
-                    *slot = None;
-                }
-                return Reply::Unreachable;
-            }
+        let Ok(response) = sent else {
+            self.clear_address(&address);
+            return Reply::Unreachable;
         };
         let status = response.status();
         let streamed = response
@@ -385,13 +384,18 @@ impl Bridge {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/event-stream"));
         let Ok(body) = response.bytes().await else {
+            self.clear_address(&address);
             return Reply::Unreachable;
         };
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Reply::Unauthorized;
         }
-        if status == reqwest::StatusCode::ACCEPTED || body.is_empty() {
+        if status == reqwest::StatusCode::ACCEPTED {
             return Reply::Forwarded(None);
+        }
+        if status.is_success() && body.is_empty() {
+            self.clear_address(&address);
+            return Reply::Unreachable;
         }
         let parsed = if streamed {
             String::from_utf8_lossy(&body)
@@ -411,6 +415,14 @@ impl Bridge {
                     .to_owned(),
             ),
             None => Reply::Problem(format!("Apple Bridge answered with HTTP {status}.")),
+        }
+    }
+
+    fn clear_address(&self, failed_address: &str) {
+        if let Ok(mut slot) = self.address.lock()
+            && slot.as_deref() == Some(failed_address)
+        {
+            *slot = None;
         }
     }
 
@@ -452,11 +464,19 @@ impl Bridge {
         }
     }
 
-    fn forget(&self) {
-        if let Some(key) = self.key() {
-            let _ = std::fs::remove_file(self.store().join(key));
-        }
-        self.access.send_replace(Access::Unasked);
+    fn forget(&self, failed_token: &str) {
+        self.access.send_if_modified(|access| {
+            if !matches!(access, Access::Allowed(token) if token == failed_token) {
+                return false;
+            }
+            if let Some(key) = self.key()
+                && self.cached_token(&key).as_deref() == Some(failed_token)
+            {
+                let _ = std::fs::remove_file(self.store().join(key));
+            }
+            *access = Access::Unasked;
+            true
+        });
     }
 
     fn key(&self) -> Option<String> {
@@ -465,6 +485,39 @@ impl Bridge {
             .ok()
             .and_then(|agent| agent.as_ref().map(|agent| agent.key.clone()))
     }
+}
+
+fn guide_resources() -> Value {
+    let resources = [
+        ("core", "How to work with Apple Bridge: start here"),
+        (
+            "setup",
+            "How the owner sets up Apple Bridge and connects an agent",
+        ),
+        (
+            "messages",
+            "Reading chats, sending messages and attachments",
+        ),
+        (
+            "reminders-calendar",
+            "Reminders and calendar events, dates and versions",
+        ),
+        (
+            "photos",
+            "Finding, viewing, downloading and organizing photos",
+        ),
+        ("files", "Files, documents and moving bytes through MCP"),
+    ]
+    .map(|(name, description)| {
+        json!({
+            "uri": format!("apple-bridge://guides/{name}"),
+            "name": name,
+            "title": format!("Apple Bridge guide: {name}"),
+            "description": description,
+            "mimeType": "text/markdown",
+        })
+    });
+    json!({"resources": resources})
 }
 
 fn refusal(message: &Value, method: &str, text: &str) -> Value {

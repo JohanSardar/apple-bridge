@@ -125,8 +125,20 @@ pub(crate) async fn call(
                 && input.contains_key("view")
                 && !flag(&input, "verbose")
                 && !input.contains_key("fields"));
-    if !complete_window && !crate::mcp_answer::whole(tool, &input) {
-        crate::mcp_answer::fit(&mut outcome.value, crate::mcp_answer::budget(tool, &input));
+    if !complete_window
+        && outcome.operation.as_deref() != Some("reads")
+        && !crate::mcp_answer::whole(tool, &input)
+    {
+        let offset_pages = !matches!(tool, "apple_search" | "contacts_find")
+            && !matches!(
+                outcome.operation.as_deref(),
+                Some("messages.search" | "messages.thread")
+            );
+        crate::mcp_answer::fit(
+            &mut outcome.value,
+            crate::mcp_answer::budget(tool, &input),
+            offset_pages,
+        );
     }
     outcome
 }
@@ -183,6 +195,22 @@ pub(crate) fn request_id(input: &Map<String, Value>) -> Step<String> {
 
 pub(crate) fn source_of(collection: &str) -> &str {
     collection.split('.').next().unwrap_or(collection)
+}
+
+pub(crate) fn source_problem(status: &Value, source: &str) -> Option<Problem> {
+    let data = status["records"]
+        .as_array()?
+        .iter()
+        .map(|record| &record["data"])
+        .find(|data| data["source"] == source)?;
+    let state = data["state"].as_str().filter(|state| *state != "ready")?;
+    let reason = data["reason"].as_str().filter(|reason| !reason.is_empty());
+    let guide = "Ask the owner to run bridge permissions guide on the Mac.";
+    let message = reason.map_or_else(
+        || format!("{source} is {state}"),
+        |reason| format!("{source} is {state}: {reason}"),
+    );
+    Some(Problem::new(state, format!("{message}. {guide}")).hint(guide))
 }
 
 impl Call<'_> {
@@ -321,6 +349,19 @@ impl Call<'_> {
         self.invoke(operation, &input).await.ok()
     }
 
+    pub(crate) async fn source_status(&self) -> Value {
+        self.quiet("sources.status", json!({}))
+            .await
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn require_ready(&self, source: &str) -> Step<()> {
+        match source_problem(&self.source_status().await, source) {
+            Some(problem) => Err(problem),
+            None => Ok(()),
+        }
+    }
+
     async fn status(&self) -> Step<Outcome> {
         let sources = self.quiet("sources.status", json!({})).await;
         let helper = self.quiet("helper.version", json!({"args":{}})).await;
@@ -401,14 +442,46 @@ impl Call<'_> {
             let operation = self.requested(name)?;
             return Ok(Outcome::ok(self.contract(operation)));
         }
-        if let Some(domain) = text(input, "domain") {
-            let domain = domain.to_lowercase();
-            let Some((_, about)) = self.registry.domains.iter().find(|(d, _)| *d == domain) else {
+        let domain = text(input, "domain").map(str::to_lowercase);
+        let domain_info = if let Some(domain) = domain.as_deref() {
+            let Some((_, about)) = self.registry.domains.iter().find(|(d, _)| d == domain) else {
                 let names: Vec<&String> = self.registry.domains.iter().map(|(d, _)| d).collect();
                 return Err(Problem::new("invalid", format!("unknown domain {domain}"))
                     .field("domain")
                     .expected(json!({ "domains": names })));
             };
+            Some((domain, about))
+        } else {
+            None
+        };
+        if let Some(query) = text(input, "query") {
+            let (hits, total) = crate::mcp_find::find(
+                self.registry,
+                Some(self.principal),
+                query,
+                domain.as_deref(),
+            );
+            let matches: Vec<Value> = hits
+                .iter()
+                .map(|hit| match hit {
+                    crate::mcp_find::Hit::Operation(o) => entry(o),
+                    crate::mcp_find::Hit::Route(r) => json!(route_line(r)),
+                })
+                .collect();
+            let mut value = json!({
+                "query": query,
+                "operations": matches,
+                "total": total,
+                "truncated": total > matches.len(),
+                "next": if matches.is_empty() { "Nothing matched in the requested scope. Try other words or list operations by domain." } else { "Best first. Run one with apple_read or apple_change as in its example." },
+            });
+            if let Some((domain, about)) = domain_info {
+                value["domain"] = json!(domain);
+                value["about"] = json!(about);
+            }
+            return Ok(Outcome::ok(value));
+        }
+        if let Some((domain, about)) = domain_info {
             let operations: Vec<Value> = self
                 .registry
                 .visible(Some(self.principal))
@@ -433,23 +506,6 @@ impl Call<'_> {
                 value["collections"] = json!(routes);
             }
             return Ok(Outcome::ok(value));
-        }
-        if let Some(query) = text(input, "query") {
-            let (hits, total) = crate::mcp_find::find(self.registry, Some(self.principal), query);
-            let matches: Vec<Value> = hits
-                .iter()
-                .map(|hit| match hit {
-                    crate::mcp_find::Hit::Operation(o) => entry(o),
-                    crate::mcp_find::Hit::Route(r) => json!(route_line(r)),
-                })
-                .collect();
-            return Ok(Outcome::ok(json!({
-                "query": query,
-                "operations": matches,
-                "total": total,
-                "truncated": total > matches.len(),
-                "next": if matches.is_empty() { "Nothing matched; try other words, or apple_describe with a domain such as messages." } else { "Best first. Run one with apple_read or apple_change as in its example." },
-            })));
         }
         let domains = self
             .registry
@@ -542,8 +598,7 @@ impl Call<'_> {
                     .field("reads")
                     .hint("Put each read, including this operation, inside reads."));
             }
-            let mut results = Vec::new();
-            for (index, entry) in reads.iter().enumerate() {
+            let results = futures_util::future::join_all(reads.iter().enumerate().map(|(index, entry)| async move {
                 let mut single = entry.as_object().cloned().unwrap_or_default();
                 if let Some(fields) = input.get("fields") {
                     single.insert("fields".into(), fields.clone());
@@ -557,26 +612,21 @@ impl Call<'_> {
                     .unwrap_or_default()
                     .to_owned();
                 if crate::mcp::returns_image(&mcp_registry::internal_name(&name)) {
-                    results.push(json!({"operation": name, "error": Problem::new("invalid", format!("{name} returns an image")).field(format!("reads[{index}].operation")).hint("Call it on its own with operation, so the image can be shown.").to_json()["error"]}));
-                    continue;
+                    return json!({"operation": name, "error": Problem::new("invalid", format!("{name} returns an image")).field(format!("reads[{index}].operation")).hint("Call it on its own with operation, so the image can be shown.").to_json()["error"]});
                 }
                 match Box::pin(self.read_one(&single)).await {
-                    Ok(outcome) => {
-                        results.push(json!({"operation": name, "result": outcome.value}));
-                    }
-                    Err(problem) => {
-                        results
-                            .push(json!({"operation": name, "error": problem.to_json()["error"]}));
-                    }
+                    Ok(outcome) => json!({"operation": name, "result": outcome.value}),
+                    Err(problem) => json!({"operation": name, "error": problem.to_json()["error"]}),
                 }
-            }
+            })).await;
             let failed = results.iter().filter(|r| r.get("error").is_some()).count();
-            return Ok(Outcome::ok(json!({
+            let mut value = json!({
                 "results": results,
                 "failed": failed,
-                "next": if failed == 0 { "All reads finished, in the order given." } else { "Some reads failed; each error says why. The others are complete." },
-            }))
-            .named("reads"));
+                "next": if failed == 0 { "All reads finished, in the order given." } else { "Some reads failed. Each result has either its data or an error." },
+            });
+            crate::mcp_answer::fit_reads(&mut value);
+            return Ok(Outcome::ok(value).named("reads"));
         }
         if !input.contains_key("operation") {
             return Err(Problem::new("invalid", "operation is required")
@@ -691,6 +741,12 @@ impl Call<'_> {
                 .map(str::to_owned)
                 .collect()
         });
+        if operation.name == crate::mcp_names::MAIL_LIST {
+            return self
+                .mail_list(operation, input, arguments)
+                .await
+                .map(|value| Outcome::ok(value).named(crate::mcp_names::MAIL_LIST));
+        }
         if operation.name == USAGE_SUMMARY {
             return self
                 .usage_summary(&arguments)
@@ -699,6 +755,7 @@ impl Call<'_> {
         if operation.name == crate::mcp_lookups::FREE_SLOTS {
             return self
                 .free_slots(&arguments)
+                .await
                 .map(|v| Outcome::ok(v).named(crate::mcp_lookups::FREE_SLOTS));
         }
         if operation.name == crate::mcp_lookups::SHARED {
@@ -773,6 +830,13 @@ impl Call<'_> {
             body["offset"] = json!(window.offset);
             body["limit"] = json!(window.limit);
         }
+        let today_view = operation.name == "reminders.items"
+            && text(&arguments, "smart") == Some("today")
+            && !verbose
+            && fields.is_none();
+        if today_view && text(input, "view") == Some("upcoming") {
+            body["smart"] = json!("scheduled");
+        }
         let raw = self.invoke_raw(operation, &body).await?;
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         let mut images = Vec::new();
@@ -786,6 +850,9 @@ impl Call<'_> {
         };
         let raw_value: Value =
             serde_json::from_str(&raw).map_err(|_| Problem::new("corrupt", "unreadable result"))?;
+        if !today_view {
+            self.check_empty_read(&operation.name, &raw_value).await?;
+        }
         let value = &raw_value;
         let value = if operation.kind == OperationKind::Query {
             let mut out = query_result(value, verbose, fields.as_deref());
@@ -807,7 +874,7 @@ impl Call<'_> {
             Value::Object(_) => value,
             other => json!({ "items": other }),
         };
-        let value = if verbose {
+        let value = if verbose || crate::mcp_answer::whole_operation(&operation.public) {
             value
         } else {
             self.agent_view(operation, &arguments, &raw_value, value, input)
@@ -857,8 +924,13 @@ impl Call<'_> {
         if operation.name == "calendar.create_event" {
             let name = arguments.remove("calendar");
             if name.is_some() || !arguments.contains_key("calendar_id") {
-                let (calendar, _) =
-                    self.calendar_for(name.as_ref().and_then(Value::as_str), true)?;
+                let (calendar, _) = self
+                    .calendar_for(
+                        name.as_ref().and_then(Value::as_str),
+                        true,
+                        &self.calendars()?,
+                    )
+                    .await?;
                 arguments.insert("calendar_id".into(), json!(calendar));
             }
         }
@@ -1142,10 +1214,8 @@ impl Call<'_> {
         Ok(match list {
             Some(list) if list.starts_with("lst_") => (list.to_owned(), None),
             _ => {
-                if list.is_some() {
-                    self.require("reminders:read", "finding a reminder list by name")
-                        .map_err(|problem| problem.field("list").hint("Pass the list's lst_ ID instead, or ask the owner to grant reminders:read."))?;
-                }
+                self.require("reminders:read", "finding a reminder list")
+                    .map_err(|problem| problem.field("list").hint("Pass the list's lst_ ID instead, or ask the owner to grant reminders:read."))?;
                 let lists = self
                     .invoke(
                         self.operation("reminders.lists")?,
@@ -1166,7 +1236,14 @@ impl Call<'_> {
                         ))
                     })
                     .collect();
-                pick("list", list, &entries, "reminder list")?
+                let picked = pick("list", list, &entries, "reminder list");
+                if picked
+                    .as_ref()
+                    .is_err_and(|problem| problem.code == "not_found")
+                {
+                    self.require_ready("reminders").await?;
+                }
+                picked?
             }
         })
     }
@@ -1228,6 +1305,9 @@ impl Call<'_> {
         let more = contacts.len() as u64 > limit || (limit == 25 && contacts.len() == 25);
         contacts.truncate(usize::try_from(limit).unwrap_or(25));
         let count = contacts.len();
+        if count == 0 {
+            self.require_ready("contacts").await?;
+        }
         Ok(Outcome::ok(json!({
             "contacts": contacts,
             "page": crate::mcp_answer::cursor_page(
@@ -1284,7 +1364,14 @@ impl Call<'_> {
                 {
                     entries.swap(0, at);
                 }
-                pick("folder", folder, &entries, "notes folder").map_err(|problem| {
+                let picked = pick("folder", folder, &entries, "notes folder");
+                if picked
+                    .as_ref()
+                    .is_err_and(|problem| problem.code == "not_found")
+                {
+                    self.require_ready("notes").await?;
+                }
+                picked.map_err(|problem| {
                     if entries.is_empty() {
                         problem.hint("Create a folder first with apple_change operation notes.create_folder, then pass its fld_ ID as folder.")
                     } else {
@@ -1308,6 +1395,7 @@ impl Call<'_> {
     }
 
     async fn blob_read(&self, arguments: &Map<String, Value>) -> Step<Value> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
         let digest = arguments
             .get("digest")
             .and_then(Value::as_str)
@@ -1322,28 +1410,40 @@ impl Call<'_> {
                     .field("record_id")
                     .hint("Use the query_id or record_id that came with the digest.")
             })?;
-        let bytes = crate::blobs::blob_bytes(self.frontdoor, self.principal, record, digest)
-            .await
-            .map_err(|error| from_error(&error, self.registry.find(BLOB_READ), self.principal))?;
-        let offset = usize::try_from(arguments.get("offset").and_then(Value::as_u64).unwrap_or(0))
-            .unwrap_or(usize::MAX);
-        let length = usize::try_from(
-            arguments
-                .get("length")
-                .and_then(Value::as_u64)
-                .unwrap_or(524_288),
-        )
-        .unwrap_or(524_288)
-        .min(524_288);
-        let start = offset.min(bytes.len());
-        let end = start.saturating_add(length).min(bytes.len());
+        let from_blob_error = |error: &ab_operations::Error| {
+            from_error(error, self.registry.find(BLOB_READ), self.principal)
+        };
+        let (mut file, size) =
+            crate::blobs::open_blob(self.frontdoor, self.principal, record, digest)
+                .await
+                .map_err(|error| from_blob_error(&error))?;
+        let start = arguments
+            .get("offset")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(size);
+        let length = arguments
+            .get("length")
+            .and_then(Value::as_u64)
+            .unwrap_or(524_288)
+            .min(524_288)
+            .min(size - start);
+        let mut bytes =
+            vec![0; usize::try_from(length).map_err(|_| from_blob_error(&Code::Invalid.into()))?];
+        if !bytes.is_empty() {
+            let read_error = |_| from_blob_error(&Code::Unavailable.into());
+            file.seek(std::io::SeekFrom::Start(start))
+                .await
+                .map_err(read_error)?;
+            file.read_exact(&mut bytes).await.map_err(read_error)?;
+        }
         Ok(json!({
             "digest": digest,
-            "size": bytes.len(),
+            "size": size,
             "offset": start,
-            "length": end - start,
-            "done": end == bytes.len(),
-            "data_base64": STANDARD.encode(&bytes[start..end]),
+            "length": length,
+            "done": start + length == size,
+            "data_base64": STANDARD.encode(bytes),
         }))
     }
 
@@ -1857,7 +1957,7 @@ pub(crate) fn change_result(record: &Value, request_id: &str, verbose: bool) -> 
     let mut value = json!({
         "status": status,
         "request_id": request_id,
-        "operation": operation,
+        "operation": mcp_registry::public_name(operation),
         "ids": ids,
         "next": next,
     });
@@ -1929,7 +2029,7 @@ fn photos_change(
         return json!({
             "status": "awaiting_approval",
             "request_id": request_id,
-            "operation": name,
+            "operation": mcp_registry::public_name(name),
             "ids": [],
             "next": format!("The owner set this agent to ask first. Tell them what you asked for; after they approve it, repeat this exact call with request_id {request_id} once."),
         });
@@ -1939,7 +2039,7 @@ fn photos_change(
         return json!({
             "status": "done",
             "request_id": request_id,
-            "operation": name,
+            "operation": mcp_registry::public_name(name),
             "ids": photos_ids(arguments, &Value::Null),
             "verification": "This request had already run; its result was not kept. Nothing ran again.",
             "next": "Done earlier. Read the album or photo to see the result. Do not repeat it with a new request_id.",
@@ -1948,7 +2048,7 @@ fn photos_change(
     let mut result = json!({
         "status": "done",
         "request_id": request_id,
-        "operation": name,
+        "operation": mcp_registry::public_name(name),
         "ids": photos_ids(arguments, &value["result_json"]),
         "result": compact(&value["result_json"], verbose, None),
         "verification": if replayed { "This request had already run; this is its kept result. Nothing ran again." } else { "Read back from Photos on the Mac." },
@@ -2001,7 +2101,7 @@ fn photos_status(name: &str, request_id: &str, record: &Value, verbose: bool) ->
         }),
     };
     value["request_id"] = json!(request_id);
-    value["operation"] = json!(name);
+    value["operation"] = json!(mcp_registry::public_name(name));
     if verbose {
         value["details"] = record.clone();
     }

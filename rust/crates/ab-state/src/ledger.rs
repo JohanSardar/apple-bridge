@@ -323,11 +323,13 @@ impl State<Gateway> {
         Ok(out)
     }
     pub fn pending_approvals(&self) -> Result<Vec<CommandRecord>> {
-        Ok(self
-            .commands()?
-            .into_iter()
-            .filter(|r| r.state == CommandState::AwaitingApproval)
-            .collect())
+        crate::decoded_rows(
+            self.ledger.as_ref().ok_or(ErrorCode::Unavailable)?,
+            "SELECT payload FROM commands WHERE state='awaiting_approval'
+             ORDER BY rtrim(json_extract(payload,'$.created_at'),'Z') DESC, id DESC",
+            &[],
+            |bytes| crate::stored_row(bytes, |row| row),
+        )
     }
     pub fn transition_command(
         &mut self,

@@ -13,7 +13,13 @@ use axum::{
 use futures_util::StreamExt;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    fs::File,
+    io::{Seek, Write},
+    sync::Arc,
+    time::Duration,
+};
 use tower::ServiceExt;
 
 #[derive(Debug)]
@@ -40,12 +46,17 @@ impl Identity for Expiring {
 #[derive(Debug)]
 struct Quiet;
 impl ReadStore for Quiet {
-    fn blob<'a>(&'a self, _: &'a Visibility, record: &'a str, _: &'a str) -> Task<'a, Vec<u8>> {
+    fn blob<'a>(&'a self, _: &'a Visibility, record: &'a str, _: &'a str) -> Task<'a, File> {
         Box::pin(async move {
             match record {
                 "corrupt" => Err(Code::Corrupt.into()),
                 "deadline" => Err(Code::Deadline.into()),
-                _ => Ok(b"fixture".to_vec()),
+                _ => {
+                    let mut file = tempfile::tempfile().map_err(|_| Code::Unavailable)?;
+                    file.write_all(b"fixture").map_err(|_| Code::Unavailable)?;
+                    file.rewind().map_err(|_| Code::Unavailable)?;
+                    Ok(file)
+                }
             }
         })
     }
@@ -278,6 +289,25 @@ async fn body_limits_return_json_and_uploads_can_exceed_the_default_extractor_li
 
 #[tokio::test]
 async fn blob_failures_use_json_and_preserve_range_metadata() {
+    for (range, expected_range, bytes) in [
+        ("bytes=1-3", "bytes 1-3/7", &b"ixt"[..]),
+        ("bytes=-2", "bytes 5-6/7", &b"re"[..]),
+        ("bytes=5-", "bytes 5-6/7", &b"re"[..]),
+    ] {
+        let response = router(None, 100)
+            .oneshot(
+                request("GET", "/v1/blobs/digest?record=fixture")
+                    .header(header::RANGE, range)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[header::CONTENT_RANGE], expected_range);
+        assert_eq!(to_bytes(response.into_body(), 7).await.unwrap(), bytes);
+    }
+
     for (path, range, status, code) in [
         (
             "/v1/blobs/digest",

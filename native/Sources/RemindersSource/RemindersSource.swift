@@ -136,7 +136,7 @@ public final class RemindersSource: Source {
             var result: DateComponents?
             if value != .null && !value.string.isEmpty {
                 if let date = parseTimestamp(value.string) {
-                    let fields: Set<Calendar.Component> = args["due_all_day"].bool ? [.year, .month, .day] : [.year, .month, .day, .hour, .minute, .second, .timeZone]
+                    let fields: Set<Calendar.Component> = field == "due" && args["due_all_day"].bool ? [.year, .month, .day] : [.year, .month, .day, .hour, .minute, .second, .timeZone]
                     result = Calendar.current.dateComponents(fields, from: date)
                 } else {
                     let parts = value.string.split(separator: "-").compactMap { Int($0) }
@@ -181,8 +181,13 @@ public final class RemindersSource: Source {
             guard !key.isEmpty, let list = gate.store.calendar(withIdentifier: key) else { return .object(["exists": .bool(false)]) }
             return .object(["exists": .bool(true), "writable": .bool(list.allowsContentModifications), "data": listData(list)])
         case "reminders.read_reminder":
-            guard !key.isEmpty, let reminder = try await gate.reminders().first(where: { $0.calendarItemIdentifier == key }) else { return .object(["exists": .bool(false)]) }
-            return .object(["exists": .bool(true), "writable": .bool(reminder.calendar.allowsContentModifications), "list_key": .string(reminder.calendar.calendarIdentifier), "data": data(reminder)])
+            guard !key.isEmpty else { return .object(["exists": .bool(false)]) }
+            let reminder = gate.store.calendarItem(withIdentifier: key) as? EKReminder
+            try Task.checkCancellation()
+            guard gate.authorized(.reminder) else { throw SourceFailure.permissionMissing }
+            guard let reminder else { return .object(["exists": .bool(false)]) }
+            guard let calendar = reminder.calendar else { throw SourceFailure.unavailable }
+            return .object(["exists": .bool(true), "writable": .bool(calendar.allowsContentModifications), "list_key": .string(calendar.calendarIdentifier), "data": data(reminder)])
         case "reminders.can_create_list":
             return .object(["allowed": .bool(gate.store.defaultCalendarForNewReminders()?.allowsContentModifications == true)])
         case "reminders.write":

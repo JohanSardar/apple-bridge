@@ -3,7 +3,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::watch,
@@ -324,14 +324,13 @@ impl Ingress for Tailscale {
                     tokio::time::sleep(wait).await;
                 }
             });
-            let api = self.api.resolve().await;
             let mut tasks = JoinSet::new();
             let result = loop {
                 tokio::select! {
                     () = stopped(&mut stop) => break Ok(()),
-                    result = listener.accept() => match result {
+                    result = listener.accept(), if tasks.len() < 64 => match result {
                         Ok((socket, addr)) if addr.ip().is_loopback() => {
-                            let path = path.clone(); let host = host.clone(); let gateway = gateway.clone(); let api = api.clone();
+                            let path = path.clone(); let host = host.clone(); let gateway = gateway.clone(); let api = self.api.clone();
                             tasks.spawn(async move { proxy(socket, gateway, &api, &host, &path).await });
                         }
                         Ok(_) => {}
@@ -367,36 +366,33 @@ async fn proxy(
     host: &str,
     path: &str,
 ) -> Result<()> {
-    let mut bytes = Vec::new();
-    while !bytes.ends_with(b"\r\n\r\n") {
-        if bytes.len() >= 32768 {
-            return Err(Error::Contract("proxy header limit"));
-        }
-        bytes.push(socket.read_u8().await?);
-    }
-    let text = std::str::from_utf8(&bytes).map_err(|_| Error::Contract("invalid HTTP header"))?;
+    let (bytes, header_end) =
+        tokio::time::timeout(Duration::from_secs(10), read_header(&mut socket))
+            .await
+            .map_err(|_| Error::Contract("proxy header timeout"))??;
+    let text = std::str::from_utf8(&bytes[..header_end - 4])
+        .map_err(|_| Error::Contract("invalid HTTP header"))?;
     let mut lines = text.split("\r\n");
-    let mut request = lines
-        .next()
-        .ok_or(Error::Contract("missing request"))?
-        .split(' ');
-    let method = request.next().ok_or(Error::Contract("missing method"))?;
-    let uri = request.next().ok_or(Error::Contract("missing URI"))?;
-    let version = request.next().ok_or(Error::Contract("missing version"))?;
+    let mut request = lines.next().unwrap_or_default().split(' ');
+    let (Some(method), Some(uri), Some(version), None) = (
+        request.next(),
+        request.next(),
+        request.next(),
+        request.next(),
+    ) else {
+        return Err(Error::Contract("invalid request line"));
+    };
+    if reqwest::Method::from_bytes(method.as_bytes()).is_err()
+        || uri.bytes().any(|byte| byte.is_ascii_control())
+        || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+    {
+        return Err(Error::Contract("invalid request line"));
+    }
     let suffix = uri
         .strip_prefix(path)
         .filter(|v| v.is_empty() || v.starts_with('/') || v.starts_with('?'))
         .ok_or(Error::Contract("invalid proxy capability"))?;
-    let mut headers = BTreeMap::<String, Vec<&str>>::new();
-    for line in lines.filter(|l| !l.is_empty()) {
-        let (key, value) = line
-            .split_once(':')
-            .ok_or(Error::Contract("invalid header"))?;
-        headers
-            .entry(key.to_ascii_lowercase())
-            .or_default()
-            .push(value.trim());
-    }
+    let headers = parse_headers(lines)?;
     for (key, expected) in [
         ("host", host),
         ("x-forwarded-host", host),
@@ -421,9 +417,19 @@ async fn proxy(
     } else {
         suffix.into()
     };
+    let upgrade = method == "GET"
+        && headers.get("upgrade").is_some_and(|values| {
+            matches!(values.as_slice(), [value] if value.eq_ignore_ascii_case("websocket"))
+        })
+        && headers.get("connection").is_some_and(|values| {
+            values.iter().flat_map(|value| value.split(',')).any(|token| {
+                token.trim_matches([' ', '\t']).eq_ignore_ascii_case("upgrade")
+            })
+        });
     let mut output = format!("{method} {suffix} {version}\r\n");
     for (key, values) in headers {
-        if key.starts_with("x-forwarded-") || key == "connection" {
+        if key.starts_with("x-forwarded-") || key == "connection" || (key == "upgrade" && !upgrade)
+        {
             continue;
         }
         for value in values {
@@ -440,7 +446,7 @@ async fn proxy(
         output.push_str(&device);
         output.push_str("\r\n");
     }
-    if text.to_ascii_lowercase().contains("upgrade: websocket\r\n") {
+    if upgrade {
         output.push_str("connection: upgrade\r\n");
     } else {
         output.push_str("connection: close\r\n");
@@ -448,6 +454,49 @@ async fn proxy(
     output.push_str("\r\n");
     let mut upstream = gateway.connect_stream(Some(source)).await?;
     upstream.write_all(output.as_bytes()).await?;
+    upstream.write_all(&bytes[header_end..]).await?;
     tokio::io::copy_bidirectional(&mut socket, &mut upstream).await?;
     Ok(())
+}
+
+fn parse_headers<'a>(
+    lines: impl Iterator<Item = &'a str>,
+) -> Result<BTreeMap<String, Vec<&'a str>>> {
+    let mut headers = BTreeMap::<String, Vec<&str>>::new();
+    for line in lines {
+        let (key, value) = line
+            .split_once(':')
+            .ok_or(Error::Contract("invalid header"))?;
+        let key = reqwest::header::HeaderName::from_bytes(key.as_bytes())
+            .map_err(|_| Error::Contract("invalid header name"))?;
+        reqwest::header::HeaderValue::from_bytes(value.as_bytes())
+            .map_err(|_| Error::Contract("invalid header value"))?;
+        headers
+            .entry(key.as_str().to_owned())
+            .or_default()
+            .push(value.trim_matches([' ', '\t']));
+    }
+    Ok(headers)
+}
+
+async fn read_header(socket: &mut tokio::net::TcpStream) -> Result<(Vec<u8>, usize)> {
+    const LIMIT: usize = 32_768;
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 4096];
+    while bytes.len() < LIMIT {
+        let remaining = chunk.len().min(LIMIT - bytes.len());
+        let read = socket.read(&mut chunk[..remaining]).await?;
+        if read == 0 {
+            return Err(Error::Contract("incomplete proxy header"));
+        }
+        let scan_start = bytes.len().saturating_sub(3);
+        bytes.extend_from_slice(&chunk[..read]);
+        if let Some(offset) = bytes[scan_start..]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            return Ok((bytes, scan_start + offset + 4));
+        }
+    }
+    Err(Error::Contract("proxy header limit"))
 }

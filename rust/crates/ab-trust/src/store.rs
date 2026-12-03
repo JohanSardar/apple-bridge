@@ -13,6 +13,28 @@ pub trait CredentialStore: std::fmt::Debug + Send + Sync {
     fn get(&self, key: &str) -> Result<Vec<u8>, Error>;
     fn delete(&self, key: &str) -> Result<(), Error>;
 }
+fn open_private_file(path: &Path) -> Result<File, Error> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| {
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                Error::Unauthorized
+            } else {
+                error.into()
+            }
+        })?;
+    check_private_file(&file)?;
+    Ok(file)
+}
+fn check_private_file(file: &File) -> Result<(), Error> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o777 != 0o600 {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
+}
 #[derive(Debug)]
 pub struct FileStore {
     dir: PathBuf,
@@ -33,11 +55,9 @@ impl CredentialStore for FileStore {
     }
     fn get(&self, key: &str) -> Result<Vec<u8>, Error> {
         let path = self.dir.join(fingerprint(key.as_bytes()));
-        let meta = fs::symlink_metadata(&path)?;
-        if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 {
-            return Err(Error::Unauthorized);
-        }
-        Ok(fs::read(path)?)
+        let mut bytes = Vec::new();
+        open_private_file(&path)?.read_to_end(&mut bytes)?;
+        Ok(bytes)
     }
     fn delete(&self, key: &str) -> Result<(), Error> {
         match fs::remove_file(self.dir.join(fingerprint(key.as_bytes()))) {
@@ -286,7 +306,7 @@ pub(crate) fn service_for(home: &Path) -> String {
     )
 }
 fn security(arguments: &[&str]) -> Result<Vec<u8>, Error> {
-    let mut child = Command::new("security")
+    let mut child = Command::new("/usr/bin/security")
         .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -341,9 +361,13 @@ impl KeychainStore {
             .parent()
             .ok_or(Error::Invalid)?
             .join("keychain-password");
-        let password = match fs::read(&password_path) {
-            Ok(password) => password,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        let password = match open_private_file(&password_path) {
+            Ok(file) => {
+                let mut password = Vec::new();
+                file.take(65).read_to_end(&mut password)?;
+                password
+            }
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 if self.path.exists() {
                     return Err(Error::Unauthorized);
                 }
@@ -353,16 +377,17 @@ impl KeychainStore {
                 let mut file = OpenOptions::new()
                     .write(true)
                     .create_new(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                     .mode(0o600)
                     .open(&password_path)?;
+                check_private_file(&file)?;
                 file.write_all(&password)?;
                 file.sync_all()?;
                 password
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e),
         };
-        let meta = fs::symlink_metadata(&password_path)?;
-        if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 || password.len() != 64 {
+        if password.len() != 64 {
             return Err(Error::Unauthorized);
         }
         let password = String::from_utf8(password).map_err(|_| Error::Unauthorized)?;
@@ -397,7 +422,7 @@ impl KeychainStore {
             "key": key,
             "value": data_encoding::HEXLOWER.encode(value),
         });
-        let mut child = Command::new("python3")
+        let mut child = Command::new("/usr/bin/python3")
             .args(["-c", include_str!("go_keychain.py")])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

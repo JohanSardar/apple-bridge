@@ -76,7 +76,7 @@ pub async fn serve(
                         Ok::<Request, Error>(serde_json::from_slice(&bytes)?)
                     }).await;
                     let reply = match request {
-                        Ok(Ok(Request::Backup(request))) => {
+                        Ok(Ok(Request::Backup(request))) if request.destination.is_absolute() => {
                             if tokio::task::spawn_blocking(move || state.with(|state| state.backup(request.destination))).await.is_ok_and(|result| result.is_ok()) {
                                 "ok\n".to_owned()
                             } else { "failed\n".to_owned() }
@@ -102,7 +102,7 @@ pub fn backup(home: &Path, destination: &Path) -> Result<(), Error> {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(10)))?;
     let request = serde_json::to_vec(&Backup {
-        destination: destination.to_owned(),
+        destination: std::path::absolute(destination)?,
     })?;
     if request.len() > 4096 {
         return Err(Error::Invalid);
@@ -116,7 +116,7 @@ pub fn backup(home: &Path, destination: &Path) -> Result<(), Error> {
     let mut reply = String::new();
     stream.take(16).read_to_string(&mut reply)?;
     if reply != "ok\n" {
-        return Err(Error::Invalid);
+        return Err(std::io::Error::other("The live gateway did not complete the backup.").into());
     }
     Ok(())
 }

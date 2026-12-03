@@ -251,11 +251,13 @@ impl Store {
             references: protected,
             protection,
         };
+        let mut released_pins = false;
         {
             let mut stmt = s
                 .protection
                 .prepare("SELECT pin FROM protection_released_pins")?;
             for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                released_pins = true;
                 s.manifest.pins.remove(&row?);
             }
             let mut stmt = s
@@ -272,7 +274,14 @@ impl Store {
                 }
             }
         }
+        if released_pins {
+            s.save_released_pins()?;
+        }
         let keys: Vec<_> = s.manifest.entries.keys().cloned().collect();
+        s.protection.execute(
+            "DELETE FROM protection_unreferenced WHERE digest NOT IN (SELECT value FROM json_each(?))",
+            [serde_json::to_string(&keys)?],
+        )?;
         for k in keys {
             let d = Digest::try_from(k.clone())?;
             let present = s.path(&d).is_file();
@@ -438,15 +447,7 @@ impl Store {
             size += n as u64;
         }
         if format!("{:x}", hash.finalize()) != d.0 {
-            file.set_len(0)?;
-            file.sync_all()?;
-            if let Some(e) = self.manifest.entries.get_mut(&d.0) {
-                e.state = BlobState::Failed;
-                e.received = 0;
-                e.corruptions += 1;
-            }
-            self.save()?;
-            return Err(Error::Corrupt);
+            return self.reject_transfer(d, &file);
         }
         file.sync_all()?;
         let path = self.path(d);
@@ -461,6 +462,17 @@ impl Store {
         e.size = size;
         e.received = size;
         self.save()
+    }
+    fn reject_transfer(&mut self, d: &Digest, file: &File) -> Result<(), Error> {
+        file.set_len(0)?;
+        file.sync_all()?;
+        if let Some(entry) = self.manifest.entries.get_mut(d.as_str()) {
+            entry.state = BlobState::Failed;
+            entry.received = 0;
+            entry.corruptions += 1;
+        }
+        self.save()?;
+        Err(Error::Corrupt)
     }
     pub fn open_authorized(&self, grant: &RecordGrant, d: &Digest) -> Result<File, Error> {
         if !grant.allows(d) {
@@ -520,7 +532,21 @@ impl Store {
         updates: &BTreeMap<String, Vec<Reference>>,
         release_pins: bool,
     ) -> Result<(), Error> {
-        if updates.is_empty() {
+        self.write_protection(updates, release_pins, false)
+    }
+    pub fn reconcile_protection(
+        &mut self,
+        references: &BTreeMap<String, Vec<Reference>>,
+    ) -> Result<(), Error> {
+        self.write_protection(references, true, true)
+    }
+    fn write_protection(
+        &mut self,
+        updates: &BTreeMap<String, Vec<Reference>>,
+        release_pins: bool,
+        reconcile: bool,
+    ) -> Result<(), Error> {
+        if updates.is_empty() && !reconcile {
             return Ok(());
         }
         for refs in updates.values() {
@@ -530,6 +556,9 @@ impl Store {
         }
         let now = jiff::Timestamp::now().to_string();
         let tx = self.protection.transaction()?;
+        if reconcile {
+            tx.execute("DELETE FROM protection_owners", [])?;
+        }
         for (owner, refs) in updates {
             if refs.is_empty() {
                 tx.execute("DELETE FROM protection_owners WHERE owner=?", [owner])?;
@@ -602,9 +631,10 @@ impl Store {
         for pin in released {
             self.manifest.pins.remove(&pin);
         }
-        self.save()
+        self.save_released_pins()
     }
     pub fn stage(&mut self, bytes: &[u8]) -> Result<(Digest, String), Error> {
+        static NEXT_PIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let d = Digest::try_from(format!("{:x}", Sha256::digest(bytes)))?;
         if self.begin(&d, bytes.len() as u64)?.is_some() {
             let part = self.part(&d);
@@ -619,9 +649,17 @@ impl Store {
             }
             self.finish(&d)?;
         }
+        let sequence = NEXT_PIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let pin = format!(
             "pin_{}",
-            ab_trust::fingerprint(format!("{}:{}", d.as_str(), jiff::Timestamp::now()).as_bytes())
+            ab_trust::fingerprint(
+                format!(
+                    "{}:{}:{sequence}",
+                    std::process::id(),
+                    jiff::Timestamp::now()
+                )
+                .as_bytes()
+            )
         );
         self.manifest.pins.insert(pin.clone(), d.as_str().into());
         self.save()?;
@@ -633,7 +671,13 @@ impl Store {
             [pin],
         )?;
         self.manifest.pins.remove(pin);
-        self.save()
+        self.save_released_pins()
+    }
+    fn save_released_pins(&self) -> Result<(), Error> {
+        self.save()?;
+        self.protection
+            .execute("DELETE FROM protection_released_pins", [])?;
+        Ok(())
     }
     pub fn gc(&mut self, now: jiff::Timestamp, grace_seconds: i64) -> Result<usize, Error> {
         let remove: Vec<_> = self
@@ -662,6 +706,10 @@ impl Store {
         }
         if !remove.is_empty() {
             self.save()?;
+            self.protection.execute(
+                "DELETE FROM protection_unreferenced WHERE digest IN (SELECT value FROM json_each(?))",
+                [serde_json::to_string(&remove)?],
+            )?;
         }
         Ok(remove.len())
     }
@@ -700,15 +748,19 @@ impl Store {
             if bytes.len() > 256 << 10 || bytes.is_empty() && !done {
                 return Err(Error::Invalid);
             }
-            if size > 0 && offset.saturating_add(bytes.len() as u64) > size {
-                return Err(Error::Corrupt);
+            let end = offset.saturating_add(bytes.len() as u64);
+            if size > 0 && (end > size || done && end != size) {
+                let file = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .mode(0o600)
+                    .open(self.part(digest))?;
+                return self.reject_transfer(digest, &file);
             }
             self.chunk(digest, offset, &bytes)?;
-            offset += bytes.len() as u64;
+            offset = end;
             if done {
-                if size > 0 && offset != size {
-                    return Err(Error::Corrupt);
-                }
                 return self.finish(digest);
             }
         }

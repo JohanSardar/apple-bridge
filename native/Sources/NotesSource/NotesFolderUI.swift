@@ -107,14 +107,13 @@ public enum NotesFolderUI {
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: report.path)
         }
         guard available else { throw SourceFailure.permissionMissing }
-        guard oldTitle.hasPrefix("Bridge Test [ab-test "), newTitle.hasPrefix("Bridge Test [ab-test ") else { throw SourceFailure.unsupported }
         deadline = Date().addingTimeInterval(8)
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Notes").first else { throw SourceFailure.unavailable }
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.5)
         _ = app.activate()
         stage = "show_folder"
-        _ = try NotesScript.run("show folder id " + NotesScript.quote(id))
+        _ = try await NotesScript.run("show folder id " + NotesScript.quote(id))
         try await Task.sleep(for: .milliseconds(250))
         stage = "find_row"
         let rows = all(root).filter { node in value(node, kAXRoleAttribute) == kAXRowRole && all(node).contains { child in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute].contains { [oldTitle, newTitle].contains(value(child, $0)) } } }

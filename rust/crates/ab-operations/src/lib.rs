@@ -24,7 +24,10 @@ use ab_catalog::{OperationKind, operations};
 pub use adapters::{StateReads, TrustIdentity, write_visibility as state_visibility};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
-use std::{collections::BTreeMap, fmt::Debug, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap, fmt::Debug, fs::File, future::Future, pin::Pin, sync::Arc,
+    time::Duration,
+};
 pub type Task<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
 pub type Visibility = BTreeMap<String, bool>;
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,10 +352,10 @@ pub trait ReadStore: Debug + Send + Sync {
         _principal: &'a Principal,
         _id: &'a str,
         _digest: &'a str,
-    ) -> Task<'a, Vec<u8>> {
+    ) -> Task<'a, File> {
         Box::pin(async { Err(Code::NotFound.into()) })
     }
-    fn cache_blob<'a>(&'a self, _digest: &'a str, _bytes: Vec<u8>) -> Task<'a, Vec<u8>> {
+    fn cache_blob<'a>(&'a self, _digest: &'a str, _file: File, _size: u64) -> Task<'a, ()> {
         Box::pin(async { Err(Code::Unavailable.into()) })
     }
 
@@ -379,11 +382,14 @@ pub trait ReadStore: Debug + Send + Sync {
         _visibility: &'a Visibility,
         _record: &'a str,
         _digest: &'a str,
-    ) -> Task<'a, Vec<u8>> {
+    ) -> Task<'a, File> {
         Box::pin(async { Err(Code::Unavailable.into()) })
     }
     fn head(&self) -> Result<Cursor, Error>;
     fn read(&self, visibility: &Visibility, query: &ReadQuery) -> Result<Box<RawValue>, Error>;
+    fn search(&self, visibility: &Visibility, query: &ReadQuery) -> Result<Box<RawValue>, Error> {
+        self.read(visibility, query)
+    }
     fn read_model(
         &self,
         visibility: &Visibility,
@@ -520,16 +526,22 @@ impl RemoteGateway {
         principal: &Principal,
         id: &str,
         digest: &str,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<File, Error> {
         use base64::Engine;
+        use tokio::io::AsyncWriteExt;
         let size = self.store.query_blob_size(principal, id, digest)?;
-        if let Ok(bytes) = self.store.cached_query_blob(principal, id, digest).await {
-            return Ok(bytes);
+        if let Ok(file) = self.store.cached_query_blob(principal, id, digest).await {
+            return Ok(file);
         }
         if size > 64 << 20 {
             return Err(Code::Invalid.into());
         }
-        let mut bytes = Vec::new();
+        let file = tokio::task::spawn_blocking(tempfile::tempfile)
+            .await
+            .map_err(|_| Code::Unavailable)?
+            .map_err(|_| Code::Unavailable)?;
+        let mut file = tokio::fs::File::from_std(file);
+        let mut offset = 0;
         loop {
             let empty = adapters::empty_command()?;
             let query = NativeQuery {
@@ -540,7 +552,7 @@ impl RemoteGateway {
             };
             let raw = serde_json::to_vec(&Forwarded {
                 blob_digest: digest,
-                blob_offset: u64::try_from(bytes.len()).map_err(|_| Code::Corrupt)?,
+                blob_offset: offset,
                 method: "query_blob",
                 command: &empty,
                 query: &CommandQuery::default(),
@@ -557,23 +569,26 @@ impl RemoteGateway {
             let chunk = base64::engine::general_purpose::STANDARD
                 .decode(encoded)
                 .map_err(|_| Code::Corrupt)?;
-            if chunk.len() > 65536
-                || bytes.len() + chunk.len() > usize::try_from(size).map_err(|_| Code::Corrupt)?
-            {
+            let length = u64::try_from(chunk.len()).map_err(|_| Code::Corrupt)?;
+            offset += length;
+            if length > 65536 || offset > size {
                 return Err(Code::Corrupt.into());
             }
-            let done = chunk.len() < 65536;
-            bytes.extend(chunk);
-            if done {
+            file.write_all(&chunk)
+                .await
+                .map_err(|_| Code::Unavailable)?;
+            if offset == size {
                 break;
             }
+            if length < 65536 {
+                return Err(Code::Corrupt.into());
+            }
         }
-        if u64::try_from(bytes.len()).map_err(|_| Code::Corrupt)? != size
-            || self.codec.fingerprint(&bytes) != digest
-        {
-            return Err(Code::Corrupt.into());
-        }
-        self.store.cache_blob(digest, bytes).await
+        file.flush().await.map_err(|_| Code::Unavailable)?;
+        self.store
+            .cache_blob(digest, file.into_std().await, size)
+            .await?;
+        self.store.cached_query_blob(principal, id, digest).await
     }
 
     async fn call(
@@ -1138,6 +1153,14 @@ impl Service {
                     .map_err(|_| Code::Invalid)?;
             let (source, _) = query.collection.split_once('.').ok_or(Code::Invalid)?;
             principal.require_explicit_scope(&format!("{source}:read"))?;
+        }
+        if name == "search" && !query.collection.is_empty() {
+            let store = Arc::clone(&self.store);
+            return tokio::task::spawn_blocking(move || {
+                ReadQuery::project(store.search(&visibility, &query)?, &query.fields)
+            })
+            .await
+            .map_err(|_| Code::Unavailable)?;
         }
         ReadQuery::project(self.store.read(&visibility, &query)?, &query.fields)
     }

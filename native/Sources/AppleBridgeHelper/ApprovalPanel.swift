@@ -35,7 +35,7 @@ struct ConnectorRequest: Decodable, Sendable, Equatable {
 final class ApprovalModel: ObservableObject {
     @Published var request: ConnectorRequest?
     @Published var outcome = ""
-    @Published var decided = ""
+    @Published var deciding = false
     var decide: (ConnectorRequest, Bool) -> Void = { _, _ in }
 }
 
@@ -60,6 +60,7 @@ struct ApprovalView: View {
                     Button("Don\u{2019}t Allow") { model.decide(request, false) }.buttonStyle(AlertButtonStyle())
                     Button("Allow") { model.decide(request, true) }.buttonStyle(AlertButtonStyle(prominent: true))
                 }
+                .disabled(model.deciding)
                 .padding(.top, 18)
             } else {
                 Text(model.outcome.isEmpty ? "Connected" : model.outcome)

@@ -161,6 +161,7 @@ pub(crate) fn contacts(db: &Connection, visibility: &Visibility, query: &Value) 
         return Ok(out);
     }
     let contacts = all(db, "contacts.contact")?;
+    let contact_ids: HashSet<_> = contacts.iter().map(|record| record.id.as_str()).collect();
     let mut groups = Vec::new();
     let mut members = None;
     for record in all(db, "contacts.group")? {
@@ -170,7 +171,7 @@ pub(crate) fn contacts(db: &Connection, visibility: &Visibility, query: &Value) 
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .filter(|id| contacts.iter().any(|record| record.id.as_str() == *id))
+            .filter(|id| contact_ids.contains(id))
             .map(str::to_owned)
             .collect();
         if record.id.as_str() == s(query, "group") {

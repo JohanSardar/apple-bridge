@@ -47,12 +47,19 @@ public final class CalendarSource: Source {
             let external = seriesIdentifier(event)
             var candidates = gate.store.calendarItems(withExternalIdentifier: external).compactMap { $0 as? EKEvent }
             if let master = gate.store.calendarItem(withIdentifier: event.calendarItemIdentifier) as? EKEvent { candidates.append(master) }
-            let anchor = event.occurrenceDate ?? event.startDate!
-            let interval = DateInterval(start: anchor.addingTimeInterval(-180 * 86400), end: anchor.addingTimeInterval(180 * 86400))
-            candidates += (try? events(interval)) ?? []
-            nativeRules = candidates.first(where: {
-                Self.canMaterialize($0) && $0.calendar.calendarIdentifier == event.calendar.calendarIdentifier && $0.calendar.source.sourceIdentifier == event.calendar.source.sourceIdentifier && (seriesIdentifier($0) == external || $0.calendarItemIdentifier == event.calendarItemIdentifier) && $0.hasRecurrenceRules
-            })?.recurrenceRules
+            func matchesSeries(_ candidate: EKEvent) -> Bool {
+                Self.canMaterialize(candidate) && candidate.hasRecurrenceRules
+                    && candidate.calendar.calendarIdentifier == event.calendar.calendarIdentifier
+                    && candidate.calendar.source.sourceIdentifier == event.calendar.source.sourceIdentifier
+                    && (seriesIdentifier(candidate) == external || candidate.calendarItemIdentifier == event.calendarItemIdentifier)
+            }
+            if let master = candidates.first(where: matchesSeries) {
+                nativeRules = master.recurrenceRules
+            } else {
+                let anchor = event.occurrenceDate ?? event.startDate!
+                let interval = DateInterval(start: anchor.addingTimeInterval(-180 * 86400), end: anchor.addingTimeInterval(180 * 86400))
+                nativeRules = (try? events(interval))?.first(where: matchesSeries)?.recurrenceRules
+            }
         }
         fields["recurrence"] = nativeRules.map(encodedRules) ?? .null
         return .object(fields)
@@ -101,7 +108,7 @@ public final class CalendarSource: Source {
         for chunk in CalendarTime.chunks(Date()) {
             for event in try events(chunk) {
                 try Task.checkCancellation()
-                guard Self.canMaterialize(event) else { throw SourceFailure.unavailable }
+                guard Self.canMaterialize(event) else { continue }
                 let native = key(event)
                 guard current["calendar.event/" + native] == nil else { continue }
                 current["calendar.event/" + native] = eventObservation(event, native: native)

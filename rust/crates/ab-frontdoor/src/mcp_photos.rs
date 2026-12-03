@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) const SHOW_MAX_BYTES: u64 = 3_750_000;
 pub(crate) const ATTACH_MAX_BYTES: u64 = 100 << 20;
-const CHUNK: u64 = 64 << 10;
+const CHUNK: u64 = 512 << 10;
 const WAIT: Duration = Duration::from_secs(90);
 
 struct PhotoFile {
@@ -29,10 +29,12 @@ impl Call<'_> {
                 .hint("photos_find returns asset_id for each photo it finds.")
         })?;
         self.require("photos:read", "showing a photo")?;
-        let details = self.photo_details(id).await?;
-        let shown = self
-            .photo_transfer(id, json!({"rendition": "display"}), SHOW_MAX_BYTES)
-            .await?;
+        let (details, shown) = tokio::join!(
+            self.photo_details(id),
+            self.photo_transfer(id, json!({"rendition": "display"}), SHOW_MAX_BYTES),
+        );
+        let details = details?;
+        let shown = shown?;
         let mut value = json!({
             "asset_id": id,
             "type": details["type"],
@@ -177,7 +179,7 @@ impl Call<'_> {
             if size > limit {
                 return Err(Problem::new(
                     "capacity",
-                    "this photo is too large to send this way",
+                    "the photo exceeds the size limit for this request",
                 ));
             }
             let chunk = STANDARD

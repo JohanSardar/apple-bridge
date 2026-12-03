@@ -1,6 +1,6 @@
 use crate::{
-    Args, Command, Error, Timestamp, Value, Violation, arr, b, base64, check, decode, n, p, s,
-    timestamp,
+    Args, Command, Error, Timestamp, Value, Violation, arr, b, base64, check, decode, n, p,
+    parse_arguments, s, timestamp,
 };
 use sha2::{Digest, Sha256};
 fn require(ok: bool, field: impl Into<String>, expected: &'static str) -> Result<(), Violation> {
@@ -346,12 +346,26 @@ fn reminders(c: &Command, a: &Args) -> Result<(), Violation> {
         _ => !s(a, "id").is_empty() && c.expected_version != 0,
     })?;
     reminder_alarms(a)?;
+    reminder_dates(a)?;
     if p(a, "priority") && !(0.0..=9.0).contains(&n(a, "priority")) {
         return Err(Violation::invalid(
             "args.priority",
             "priority is outside the supported range",
             "0 to 9",
         ));
+    }
+    Ok(())
+}
+fn reminder_dates(a: &Args) -> Result<(), Violation> {
+    for field in ["due", "start"] {
+        let value = s(a, field);
+        require(
+            value.is_empty()
+                || timestamp(value)
+                || (value.len() == 10 && value.parse::<jiff::civil::Date>().is_ok()),
+            format!("args.{field}"),
+            "an RFC 3339 timestamp, a YYYY-MM-DD date, or an empty string",
+        )?;
     }
     Ok(())
 }
@@ -423,7 +437,7 @@ fn notes(c: &Command, a: &Args) -> Result<(), Error> {
             update
                 && s(a, "folder_id").is_empty()
                 && p(a, "title")
-                && s(a, "title").starts_with("Bridge Test [ab-test")
+                && !s(a, "title").trim().is_empty()
                 && !p(a, "plain_text")
                 && s(a, "mode").is_empty()
         }
@@ -459,7 +473,11 @@ fn messages(c: &Command, a: &Args) -> Result<(), Violation> {
         "messages.react" => &["id", "part_index", "reaction", "emoji", "remove"],
         "messages.edit" => &["id", "part_index", "text"],
         "messages.unsend" => &["id", "part_index"],
-        _ => &["id"],
+        "messages.mark_read"
+        | "messages.mark_unread"
+        | "messages.delete_message"
+        | "messages.delete_chat" => &["id"],
+        _ => return Err(Error::Unsupported.into()),
     };
     allowed(c, fields, true)?;
     require(
@@ -846,10 +864,11 @@ fn contacts(c: &Command) -> Result<Args, Violation> {
         })?;
         return Ok(a);
     }
-    let v: Value = serde_json::from_str(c.args.get()).map_err(|_| Error::Invalid)?;
-    let a = v.as_object().ok_or(Error::Invalid)?;
+    let Value::Object(a) = parse_arguments(c.args.get())? else {
+        return Err(Error::Invalid.into());
+    };
     if a.contains_key("id") {
-        check(a["id"].is_string() && !s(a, "id").is_empty())?;
+        check(a["id"].is_string() && !s(&a, "id").is_empty())?;
     }
     let strings = [
         "previous_family_name",
@@ -867,7 +886,7 @@ fn contacts(c: &Command) -> Result<Args, Violation> {
         "job_title",
         "department",
     ];
-    for (k, v) in a {
+    for (k, v) in &a {
         match k.as_str() {
             "id" => {}
             "image" => {
@@ -904,13 +923,16 @@ fn contacts(c: &Command) -> Result<Args, Violation> {
             _ => check(strings.contains(&k.as_str()) && v.is_string())?,
         }
     }
+    let has_id = a.contains_key("id");
     check(match c.op.as_str() {
-        "contacts.create" => s(a, "id").is_empty() && c.expected_version == 0 && !a.is_empty(),
-        "contacts.update" => !s(a, "id").is_empty() && c.expected_version != 0 && a.len() >= 2,
-        "contacts.delete" => !s(a, "id").is_empty() && c.expected_version != 0 && a.len() == 1,
+        "contacts.create" => {
+            !has_id && c.expected_version == 0 && a.values().any(|value| !value.is_null())
+        }
+        "contacts.update" => has_id && c.expected_version != 0 && a.len() >= 2,
+        "contacts.delete" => has_id && c.expected_version != 0 && a.len() == 1,
         _ => return Err(Error::Unsupported.into()),
     })?;
-    Ok(a.clone())
+    Ok(a)
 }
 fn contact_date(v: &Value) -> Result<(), Error> {
     if v.is_null() {
@@ -930,7 +952,12 @@ fn contact_date(v: &Value) -> Result<(), Error> {
 }
 #[allow(clippy::too_many_lines)]
 fn iphone(c: &Command, a: &Args, now: Timestamp) -> Result<(), Error> {
-    check(c.args.get().len() <= 1800 && s(a, "device_id").starts_with("iphone:"))?;
+    check(
+        c.args.get().len() <= 1800
+            && s(a, "device_id")
+                .strip_prefix("iphone:")
+                .is_some_and(|id| !id.is_empty()),
+    )?;
     let op = c.op.as_str();
     if op.starts_with("iphone.alarm.") || op.starts_with("iphone.timer.") {
         check(

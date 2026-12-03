@@ -1,5 +1,6 @@
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS records(collection TEXT NOT NULL,id TEXT NOT NULL,version INTEGER NOT NULL,source TEXT NOT NULL,deleted INTEGER NOT NULL,payload BLOB NOT NULL,seq INTEGER NOT NULL,observed_at TEXT NOT NULL,PRIMARY KEY(collection,id));
+ CREATE INDEX IF NOT EXISTS records_id ON records(id);
  CREATE INDEX IF NOT EXISTS command_approval_pending ON records(source,id) WHERE collection='system.command' AND deleted=0 AND json_extract(CAST(payload AS TEXT),'$.data.awaiting_approval')=1;
  CREATE TABLE IF NOT EXISTS aliases(source TEXT NOT NULL,generation TEXT NOT NULL,collection TEXT NOT NULL,native_key TEXT NOT NULL,scoped_alias TEXT NOT NULL,record_id TEXT NOT NULL,PRIMARY KEY(source,generation,collection,native_key));
  CREATE INDEX IF NOT EXISTS aliases_scoped ON aliases(source,collection,scoped_alias);
@@ -21,6 +22,7 @@ CREATE INDEX IF NOT EXISTS calendar_timed_range ON records(julianday(json_extrac
  CREATE INDEX IF NOT EXISTS reminder_list ON records(json_extract(payload,'$.data.list_id'),id) WHERE collection='reminders.reminder' AND deleted=0;
  CREATE INDEX IF NOT EXISTS reminder_attachment ON records(json_extract(payload,'$.data.reminder_id'),id) WHERE collection='reminders.attachment' AND deleted=0;
  CREATE TABLE IF NOT EXISTS msg_by_chat(id TEXT PRIMARY KEY,chat_id TEXT NOT NULL,sent_at TEXT NOT NULL,unread INTEGER NOT NULL,originator TEXT NOT NULL,payload BLOB NOT NULL);
+ CREATE INDEX IF NOT EXISTS msg_by_sent ON msg_by_chat(sent_at DESC,id);
  CREATE INDEX IF NOT EXISTS msg_chat_time ON msg_by_chat(chat_id,sent_at,id);
  CREATE INDEX IF NOT EXISTS msg_unread ON msg_by_chat(chat_id,sent_at,id) WHERE unread=1;
  CREATE INDEX IF NOT EXISTS msg_mention ON msg_by_chat(chat_id) WHERE json_extract(payload,'$.data.has_unseen_mention')=1 AND json_extract(payload,'$.data.deleted_at') IS NULL;

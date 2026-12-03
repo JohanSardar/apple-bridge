@@ -142,17 +142,14 @@ public enum PhotosChecks {
         let download = try PhotoDownload(url: directory.appendingPathComponent("resource"), maximum: 512 << 10)
         download.append(Data(repeating: 255, count: 512 << 10))
         download.finish(error: nil)
-        var offset = 0
-        while offset < 512 << 10 {
-            let response = try download.read(id: UUID().uuidString, offset: offset, length: 512 << 10)
-            let frame: JSON = .object(["t": .string("QueryResult"), "id": .string(UUID().uuidString), "result_json": response, "blobs": .array([])])
-            try require(try JSONEncoder().encode(frame).count <= 256 << 10)
-            let bytes = Data(base64Encoded: response["bytes"].string) ?? Data()
-            try require(!bytes.isEmpty && bytes == Data(repeating: 255, count: bytes.count))
-            offset += bytes.count
-            try require(response["eof"] == .bool(offset == 512 << 10))
-        }
-        try require(offset == 512 << 10)
+        let response = try download.read(id: UUID().uuidString, offset: 0, length: 512 << 10)
+        let frame: JSON = .object(["t": .string("QueryResult"), "id": .string(UUID().uuidString), "result_json": response, "blobs": .array([])])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        try require(try encoder.encode(response).count <= 1 << 20)
+        try require(try encoder.encode(frame).count <= (1 << 20) + (64 << 10))
+        try require(Data(base64Encoded: response["bytes"].string) == Data(repeating: 255, count: 512 << 10))
+        try require(response["eof"] == .bool(true))
     }
 
     static func testCapacityAndFailureRemovePartialFiles() throws {

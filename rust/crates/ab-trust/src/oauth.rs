@@ -177,6 +177,9 @@ pub fn redirect_matches(registered: &str, presented: &str) -> bool {
     if registered == presented {
         return true;
     }
+    if !valid_redirect(presented) {
+        return false;
+    }
     let (Ok(registered), Ok(presented)) = (url::Url::parse(registered), url::Url::parse(presented))
     else {
         return false;
@@ -763,6 +766,15 @@ mod remote_agent_tests {
             authenticated.grants,
             [Grant::parse("calendar:read").unwrap()]
         );
+        assert!(
+            authority
+                .authorize(&authenticated, &Grant::parse("calendar:read").unwrap())
+                .is_ok()
+        );
+        assert!(matches!(
+            authority.authorize(&authenticated, &Grant::parse("calendar:write").unwrap()),
+            Err(crate::Error::Unauthorized)
+        ));
         for requested in ["", "calendar:read offline_access"] {
             let retry = refresh(initial, requested).unwrap();
             assert_eq!(retry.access_token, narrowed.access_token);
@@ -850,6 +862,16 @@ mod compatibility_tests {
             (
                 "http://localhost/callback",
                 "http://localhost:3118/callback?x=1",
+                false,
+            ),
+            (
+                "http://localhost/callback",
+                "http://localhost:3118/callback#fragment",
+                false,
+            ),
+            (
+                "http://localhost/callback",
+                "http://user:password@localhost:3118/callback",
                 false,
             ),
         ] {

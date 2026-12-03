@@ -56,13 +56,7 @@ impl LocalGateway {
             )?);
         }
         if record.admission_era != self.state.admission_era()? {
-            return raw(&self.transition(
-                record,
-                State::Expired,
-                Some(Disposition::Expired),
-                None,
-                None,
-            )?);
+            return raw(&self.fail_before_dispatch(record, Code::Expired.into())?);
         }
         if record.command.op == "location.current" || super::photos::mutation(&record.command.op) {
             self.forget_photos_preview(&record)?;
@@ -104,29 +98,26 @@ impl LocalGateway {
             match principal.and_then(|principal| self.authorize(&principal, &record.command.op)) {
                 Ok(principal) => principal,
                 Err(error) if error.code == Code::Unavailable => return Err(error),
-                Err(error) => {
-                    return raw(&self.transition(
-                        record,
-                        State::Rejected,
-                        Some(Disposition::RejectedBeforeDispatch),
-                        None,
-                        Some(error),
-                    )?);
-                }
+                Err(error) => return raw(&self.fail_before_dispatch(record, error)?),
             };
         if !(self.peer.available() || record.source == "iphone" && self.phone_notify.is_some()) {
             return Err(Code::Unavailable.into());
         }
-        let ttl = approval_ttl(&record)?;
-        let deadline =
-            tokio::time::Instant::now() + Duration::try_from(ttl).map_err(|_| Code::Expired)?;
-        record.expires_at = self
-            .clock
-            .now()
-            .checked_add(ttl)
-            .map_err(|_| Code::Invalid)?
-            .to_string();
-        let target = crate::command_contract::validate_at(&record.command, self.clock.now())?;
+        let now = self.clock.now();
+        let prepared = approval_ttl(&record).and_then(|ttl| {
+            let duration = Duration::try_from(ttl).map_err(|_| Code::Expired)?;
+            let deadline = tokio::time::Instant::now()
+                .checked_add(duration)
+                .ok_or(Code::Invalid)?;
+            let expires_at = now.checked_add(ttl).map_err(|_| Code::Invalid)?;
+            let target = crate::command_contract::validate_at(&record.command, now)?;
+            Ok((deadline, expires_at, target))
+        });
+        let (deadline, expires_at, target) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return raw(&self.fail_before_dispatch(record, error)?),
+        };
+        record.expires_at = expires_at.to_string();
         record = self.transition(record, State::Admitted, None, None, None)?;
         let result = raw(&record)?;
         let gateway = self.clone();

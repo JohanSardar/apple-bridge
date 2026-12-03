@@ -184,6 +184,9 @@ impl GatewayState for GatewayStore {
     fn commands(&self) -> Result<Vec<CommandRecord>, Error> {
         convert(&self.with(|s| s.commands())?)
     }
+    fn pending_approvals(&self) -> Result<Vec<CommandRecord>, Error> {
+        convert(&self.with(|s| s.pending_approvals())?)
+    }
     fn visible_commands(
         &self,
         principal: &crate::Principal,

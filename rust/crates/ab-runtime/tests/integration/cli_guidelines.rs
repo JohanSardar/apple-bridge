@@ -687,7 +687,11 @@ fn link_prints_commands_on_their_own_lines_and_a_json_document() -> Check {
     seeded_home(home.path())?;
     let (_lock, _log) = scripted_gateway(home.path(), |_, _| ok(json!({})))?;
     let bin = short_home()?;
-    fake_program(bin.path(), "codex", "exit 0")?;
+    fake_program(
+        bin.path(),
+        "codex",
+        "if [ \"$2\" = get ]; then echo \"No MCP server named '$3' found.\" >&2; exit 1; fi",
+    )?;
     let output = bridge()
         .env("PATH", with_path(bin.path()))
         .env("COLUMNS", "40")

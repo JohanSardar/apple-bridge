@@ -15,7 +15,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
 jiff.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["functions"] }
 libsqlite3-sys.workspace = true
 base64 = "0.22"
 icu_collator = "=2.1.1"

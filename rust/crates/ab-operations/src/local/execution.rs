@@ -33,20 +33,16 @@ impl LocalGateway {
                 .serialization_key_validated(&principal, &record.command, &target)
             {
                 Ok(plan) => plan,
-                Err(error) => {
-                    return self.transition(
-                        record,
-                        State::Rejected,
-                        Some(Disposition::RejectedBeforeDispatch),
-                        None,
-                        Some(error),
-                    );
-                }
+                Err(error) => return self.fail_before_dispatch(record, error),
             };
-        let key =
-            self.state
-                .serialization_key_validated(&principal, &record.command, &target, key)?;
-        let lock = self.lock(format!("object:{key}"))?;
+        let lock = self
+            .state
+            .serialization_key_validated(&principal, &record.command, &target, key)
+            .and_then(|key| self.lock(format!("object:{key}")));
+        let lock = match lock {
+            Ok(lock) => lock,
+            Err(error) => return self.fail_before_dispatch(record, error),
+        };
         let Ok(_guard) = tokio::time::timeout_at(deadline, lock.lock()).await else {
             return self.transition(
                 record,
@@ -60,7 +56,9 @@ impl LocalGateway {
             record.command.op.as_str(),
             "pdf.annotate" | "print.document"
         ) {
-            let store = self.query_store.as_ref().ok_or(Code::Unavailable)?;
+            let Some(store) = &self.query_store else {
+                return self.fail_before_dispatch(record, Code::Unavailable.into());
+            };
             let input = if record.command.op == "print.document" {
                 store.document_file(&principal, &record.command.args).await
             } else {
@@ -68,15 +66,7 @@ impl LocalGateway {
             };
             match input {
                 Ok(document) => Some(document),
-                Err(error) => {
-                    return self.transition(
-                        record,
-                        State::Rejected,
-                        Some(Disposition::RejectedBeforeDispatch),
-                        None,
-                        Some(error),
-                    );
-                }
+                Err(error) => return self.fail_before_dispatch(record, error),
             }
         } else {
             None
@@ -87,43 +77,22 @@ impl LocalGateway {
         }
         let (mut plan, _lease) = match self.actions.prepare(&principal, &execution) {
             Ok(plan) => plan,
-            Err(error) => {
-                return self.transition(
-                    record,
-                    State::Rejected,
-                    Some(Disposition::RejectedBeforeDispatch),
-                    None,
-                    Some(error),
-                );
-            }
+            Err(error) => return self.fail_before_dispatch(record, error),
         };
         let _files = if let Some(store) = &self.query_store {
             match store.message_files(&record, &mut plan).await {
                 Ok(files) => files,
-                Err(error) => {
-                    return self.transition(
-                        record,
-                        State::Rejected,
-                        Some(Disposition::RejectedBeforeDispatch),
-                        None,
-                        Some(error),
-                    );
-                }
+                Err(error) => return self.fail_before_dispatch(record, error),
             }
         } else {
             None
         };
         plan.action = match crate::command_contract::prepared(&record.command, &plan.action) {
             Ok(action) => action,
-            Err(error) => {
-                return self.transition(
-                    record,
-                    State::Rejected,
-                    Some(Disposition::RejectedBeforeDispatch),
-                    None,
-                    Some(error),
-                );
-            }
+            Err(error) => return self.fail_before_dispatch(record, error),
+        };
+        let Ok(expires_at) = GoTime::parse(&record.expires_at) else {
+            return self.fail_before_dispatch(record, Code::Invalid.into());
         };
         let prepared = tokio::time::timeout_at(
             deadline,
@@ -135,7 +104,7 @@ impl LocalGateway {
                 request_hash: record.request_hash.clone(),
                 action: Some(plan.action),
                 expected_state: plan.expected_state,
-                expires_at: GoTime::parse(&record.expires_at).map_err(|_| Code::Invalid)?,
+                expires_at,
                 ..IpcFrame::default()
             }),
         )
@@ -165,9 +134,13 @@ impl LocalGateway {
             return Ok(record);
         }
         if prepared.t == "Rejected" {
-            let error = self
+            let error = match self
                 .actions
-                .conflict(&principal, &record.command, &prepared)?;
+                .conflict(&principal, &record.command, &prepared)
+            {
+                Ok(error) => error,
+                Err(error) => Some(error),
+            };
             return self.transition(
                 record,
                 State::Rejected,
@@ -185,7 +158,11 @@ impl LocalGateway {
                 Some(Code::Corrupt.into()),
             );
         }
-        record = self.transition(record, State::Prepared, None, Some(raw(&prepared)?), None)?;
+        let evidence = match raw(&prepared) {
+            Ok(evidence) => evidence,
+            Err(error) => return self.fail_before_dispatch(record, error),
+        };
+        record = self.transition(record, State::Prepared, None, Some(evidence), None)?;
         if tokio::time::Instant::now() >= deadline {
             return self.transition(
                 record,

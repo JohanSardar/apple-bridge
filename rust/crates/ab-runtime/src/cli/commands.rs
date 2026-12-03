@@ -520,6 +520,7 @@ fn modified(path: &Path) -> String {
 
 #[allow(clippy::too_many_lines)]
 pub fn backup(home: &Path, args: &BackupArgs) -> Outcome {
+    use std::os::unix::fs::PermissionsExt;
     let destination = &args.path;
     if destination.as_os_str().is_empty() {
         return Err(Failure::new(
@@ -608,23 +609,18 @@ pub fn backup(home: &Path, args: &BackupArgs) -> Outcome {
             nothing_changed: "The existing file was kept.",
         })?;
     }
-    let name = destination
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let staged = parent.join(format!(".{name}.bridge-{}.tmp", std::process::id()));
-    let _ = std::fs::remove_file(&staged);
+    let directory = tempfile::Builder::new()
+        .prefix(".bridge-backup-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::path::absolute(&parent)?)?;
+    let staged = directory.path().join("state.db");
     crate::maintenance::backup(home, &staged).map_err(|error| {
-        let _ = std::fs::remove_file(&staged);
-        match error {
-            Error::Invalid => not_set_up(home),
-            other => Failure::new(
-                Reason::UnhealthyHome,
-                format!("Failed to back up {}.", home.display()),
-            )
-            .row("Detail", ui::clean(&other.to_string()))
-            .then("Check the home", ["bridge", "doctor"]),
-        }
+        Failure::new(
+            Reason::UnhealthyHome,
+            format!("Failed to back up {}.", home.display()),
+        )
+        .row("Detail", ui::clean(&error.to_string()))
+        .then("Check the home", ["bridge", "doctor"])
     })?;
     let placed = if existed {
         std::fs::rename(&staged, destination)
@@ -632,7 +628,6 @@ pub fn backup(home: &Path, args: &BackupArgs) -> Outcome {
         ab_sys::rename_exclusive(&staged, destination)
     };
     if let Err(error) = placed {
-        let _ = std::fs::remove_file(&staged);
         if error.kind() == std::io::ErrorKind::AlreadyExists {
             return Err(Failure::new(
                 Reason::DestinationExists,

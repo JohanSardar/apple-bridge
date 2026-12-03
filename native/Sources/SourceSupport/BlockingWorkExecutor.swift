@@ -31,7 +31,13 @@ public final class BlockingWorkExecutor: TaskExecutor, @unchecked Sendable {
             while next == jobs.count { condition.wait() }
             let job = jobs[next]
             next += 1
-            if next == jobs.count { jobs.removeAll(keepingCapacity: true); next = 0 }
+            if next == jobs.count {
+                jobs.removeAll(keepingCapacity: true)
+                next = 0
+            } else if next > 64 && next * 2 >= jobs.count {
+                jobs.removeFirst(next)
+                next = 0
+            }
             condition.unlock()
             job.runSynchronously(on: executor)
         }

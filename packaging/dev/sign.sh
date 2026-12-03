@@ -5,6 +5,9 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 [[ $# -ge 1 && $# -le 2 ]] || exit 1
 if [[ ${APPLE_BRIDGE_SIGNING_IDENTITY:-} == - ]]; then
     [[ ${APPLE_BRIDGE_NATIVE_LAB:-1} == 1 ]] || exit 1
+    if [[ -f "$1/Contents/MacOS/bridge" ]]; then
+        codesign --force --sign - --options runtime --timestamp=none --identifier bridge "$1/Contents/MacOS/bridge"
+    fi
     if [[ -f "$1/Contents/MacOS/ab-session" ]]; then
         codesign --force --sign - --options runtime --timestamp=none --identifier ab-session "$1/Contents/MacOS/ab-session"
     fi

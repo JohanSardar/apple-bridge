@@ -119,17 +119,35 @@ const ASK_LIFETIME: Duration = Duration::from_mins(5);
 const ASK_ABANDONED: Duration = Duration::from_secs(20);
 const ASK_COLLECTION: Duration = Duration::from_secs(30);
 const ASKS_WAITING: usize = 8;
+const LOCAL_PANEL_RETRY: Duration = Duration::from_secs(3);
+
+fn ask_expiry() -> Result<String, Error> {
+    jiff::Timestamp::now()
+        .checked_add(ASK_LIFETIME)
+        .map(|expires| expires.to_string())
+        .map_err(|_| Error::Unavailable)
+}
 #[derive(Debug)]
 struct AgentAsk {
     summary: Summary,
     secret: String,
     expires: Instant,
     seen: Instant,
+    last_announced: Instant,
     identity: Option<String>,
     outcome: Option<bool>,
     token: Option<String>,
     collected: bool,
 }
+impl AgentAsk {
+    fn refresh(&mut self, now: Instant) -> Result<(), Error> {
+        self.summary.expires_at = ask_expiry()?;
+        self.seen = now;
+        self.expires = now + ASK_LIFETIME;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct AgentTicket {
     pub id: String,
@@ -299,15 +317,12 @@ impl Connectors {
                 && a.summary.resource == resource
         });
         if let Some(ask) = repeated {
-            ask.seen = now;
-            ask.expires = now + ASK_LIFETIME;
+            ask.refresh(now)?;
             let ticket = AgentTicket {
                 id: ask.summary.id.clone(),
                 secret: ask.secret.clone(),
                 expires_at: ask.summary.expires_at.clone(),
             };
-            drop(asks);
-            self.announce();
             return Ok(ticket);
         }
         if asks.values().filter(|a| a.outcome.is_none()).count() >= ASKS_WAITING {
@@ -320,10 +335,7 @@ impl Connectors {
             asks.remove(&abandoned);
         }
         let scopes = agent_scopes();
-        let clock = jiff::Timestamp::now();
-        let expires_at = jiff::Timestamp::new(clock.as_second() + 300, clock.subsec_nanosecond())
-            .map_err(|_| Error::Unavailable)?
-            .to_string();
+        let expires_at = ask_expiry()?;
         let id = format!("agent:{}", oauth::token(32));
         let secret = oauth::token(32);
         asks.insert(
@@ -348,6 +360,7 @@ impl Connectors {
                 secret: secret.clone(),
                 expires: now + ASK_LIFETIME,
                 seen: now,
+                last_announced: now,
                 identity: identity.map(str::to_owned),
                 outcome: None,
                 token: None,
@@ -399,10 +412,15 @@ impl Connectors {
         }
         let answer = match ask.outcome {
             None => {
-                ask.seen = now;
-                ask.expires = now + ASK_LIFETIME;
-                drop(asks);
-                self.announce();
+                ask.refresh(now)?;
+                let reopen = ask.summary.source == "this_mac"
+                    && ask.summary.resource.is_none()
+                    && now.duration_since(ask.last_announced) >= LOCAL_PANEL_RETRY;
+                if reopen {
+                    ask.last_announced = now;
+                    drop(asks);
+                    self.announce();
+                }
                 return Ok(AgentAnswer {
                     state: "waiting",
                     token: None,
@@ -752,6 +770,75 @@ mod tests {
                 .agent_answer_at(&ticket.id, &ticket.secret, Some(resource))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn polling_refreshes_expiry_and_only_retries_local_panels() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let (_home, queue) = queue();
+        let announced = Arc::new(AtomicU32::new(0));
+        let count = announced.clone();
+        queue.on_waiting(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        for resource in [None, Some("https://mac.example.ts.net:8443/mcp")] {
+            let ticket = queue
+                .ask_for_agent(
+                    "Fixture",
+                    "this_mac",
+                    resource.map(str::to_owned),
+                    Some("fixture"),
+                )
+                .expect("ask");
+            let initial_count = announced.load(Ordering::SeqCst);
+            queue
+                .asks
+                .lock()
+                .expect("asks")
+                .get_mut(&ticket.id)
+                .expect("ticket")
+                .summary
+                .expires_at = "2000-01-01T00:00:00Z".into();
+            let repeated = queue
+                .ask_for_agent(
+                    "Fixture",
+                    "this_mac",
+                    resource.map(str::to_owned),
+                    Some("fixture"),
+                )
+                .expect("repeat");
+            assert_eq!(ticket.id, repeated.id);
+            assert!(repeated.expires_at.as_str() > "2000-01-01T00:00:00Z");
+            queue
+                .agent_answer(&ticket.id, &ticket.secret)
+                .expect("poll");
+            assert_eq!(announced.load(Ordering::SeqCst), initial_count);
+
+            {
+                let mut asks = queue.asks.lock().expect("asks");
+                let ask = asks.get_mut(&ticket.id).expect("ticket");
+                ask.last_announced = Instant::now()
+                    .checked_sub(LOCAL_PANEL_RETRY)
+                    .expect("retry deadline");
+                ask.summary.expires_at = "2000-01-01T00:00:00Z".into();
+            }
+            queue
+                .agent_answer(&ticket.id, &ticket.secret)
+                .expect("poll after Helper exits");
+            assert_eq!(
+                announced.load(Ordering::SeqCst),
+                initial_count + u32::from(resource.is_none())
+            );
+            let pending = queue.pending().expect("pending");
+            let summary = pending
+                .iter()
+                .find(|summary| summary.id == ticket.id)
+                .expect("ticket");
+            assert!(summary.expires_at.as_str() > "2000-01-01T00:00:00Z");
+            queue.decide(&ticket.id, "", false).expect("deny");
+        }
     }
 
     #[test]

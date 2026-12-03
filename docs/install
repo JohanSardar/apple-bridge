@@ -44,8 +44,11 @@ add_to_path() {
     esac
     line='export PATH="$HOME/.local/bin:$PATH"'
     if ! grep -Fqx "$line" "$profile" 2>/dev/null; then
-        printf '\n%s\n' "$line" >>"$profile"
-        echo "Added ~/.local/bin to your PATH in $profile."
+        if (printf '\n%s\n' "$line" >>"$profile") 2>/dev/null; then
+            echo "Added ~/.local/bin to your PATH in $profile."
+        else
+            echo "Apple Bridge: couldn't update $profile. Add this to your shell startup file: $line" >&2
+        fi
     fi
     echo "Open a new terminal, or run this in the current one: $line"
 }

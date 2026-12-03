@@ -60,11 +60,16 @@ pub fn parse(value: &str) -> Result<MailboxUrl> {
         host.split_once(':')
             .map_or((host, None), |(host, port)| (host, Some(port)))
     };
-    if host.is_empty() || port.is_some_and(|port| !port.bytes().all(|b| b.is_ascii_digit())) {
+    let local = authority.is_empty() && scheme.eq_ignore_ascii_case("local");
+    if (host.is_empty() && !local)
+        || port.is_some_and(|port| !port.bytes().all(|b| b.is_ascii_digit()))
+    {
         return Err(Error::Corrupt);
     }
     let host = decode(host)?;
-    let account = if let Some(user) = user {
+    let account = if local {
+        "local".into()
+    } else if let Some(user) = user {
         format!("{}@{host}", decode(user)?)
     } else {
         host

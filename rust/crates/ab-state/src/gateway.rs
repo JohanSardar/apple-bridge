@@ -410,7 +410,7 @@ impl State<Gateway> {
         {
             resolve(&tx, c, o, true)?;
         }
-        let index = contact_index(&tx)?;
+        let mut index = None;
         let mut refresh = false;
         for o in observations {
             if o.kind == "alias" {
@@ -470,7 +470,11 @@ impl State<Gateway> {
                     serde_json::from_str(o.data.as_ref().ok_or(ErrorCode::Invalid)?.get())?;
                 references(&tx, c, &mut value)?;
                 if o.collection == "messages.handle" {
-                    link(&mut value, &index)?;
+                    let contacts = match &index {
+                        Some(contacts) => contacts,
+                        None => index.insert(contact_index(&tx)?),
+                    };
+                    link(&mut value, contacts)?;
                 }
                 if o.collection == "notes.note" {
                     note_version(old.as_ref(), &mut value)?;
@@ -684,7 +688,9 @@ impl State<Gateway> {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let staged = parent.join(format!("backup-{}.db", new_id("")?));
+        let staging = parent.join(new_id(".bridge-backup-")?);
+        std::fs::DirBuilder::new().mode(0o700).create(&staging)?;
+        let staged = staging.join("state.db");
         let result = (|| {
             self.db.execute(
                 "VACUUM INTO ?",
@@ -693,11 +699,12 @@ impl State<Gateway> {
             std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
             std::fs::File::open(&staged)?.sync_all()?;
             std::fs::rename(&staged, path)?;
+            std::fs::remove_dir(&staging)?;
             std::fs::File::open(parent)?.sync_all()?;
             Ok(())
         })();
-        if staged.exists() {
-            let _ = std::fs::remove_file(staged);
+        if result.is_err() {
+            let _ = std::fs::remove_dir_all(staging);
         }
         result
     }

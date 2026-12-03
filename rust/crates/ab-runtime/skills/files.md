@@ -2,7 +2,7 @@
 
 ## Files on the Mac
 
-- `files.search` finds files by name or content in the folders the owner shared; `files.read` reads a text file.
+- `files.search` finds files by name or content in the folders the owner shared; `files.read` reads any file in the shared folders and returns its metadata and a blob handle for `bridge.read_blob`.
 - `pdf.read_text` and `pdf.search` read PDFs; `vision.read_text` reads text in images; `audio.transcribe` transcribes audio.
 
 ## Bytes through MCP

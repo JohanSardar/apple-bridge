@@ -364,11 +364,12 @@ pub(crate) fn items(db: &Connection, visibility: &Visibility, query: &Value) -> 
             section("date", &day, &day, &json!(0))
         } else if smart == "all" || smart == "completed" {
             let id = s(&fields, "list_id");
-            let l = lists
+            let ld = lists
                 .iter()
                 .find(|record| record.id.as_str() == id)
-                .ok_or(ErrorCode::NotFound)?;
-            let ld = data(l)?;
+                .map(data)
+                .transpose()?
+                .unwrap_or(Value::Null);
             let mut sec = section(
                 "list",
                 id,

@@ -505,26 +505,31 @@ impl Hub {
         self.capture.as_ref()?.queries.staged(prefix)
     }
 
-    pub(super) fn reply_query(&self, reply: &Value) -> Result<(), Error> {
-        send_large(
-            &mut *self.gateway.lock().map_err(|_| Error::WorkerPanicked)?,
-            reply,
-        )
+    pub(super) fn reply_query(
+        &self,
+        frame: &IpcFrame,
+        answer: impl FnOnce(&Value) -> Value,
+    ) -> Result<(), Error> {
+        let args = frame
+            .args
+            .as_deref()
+            .map_or(Ok(Value::Null), |args| serde_json::from_str(args.get()));
+        let failure = |code: &str| json!({"t": "QueryError", "id": frame.id, "code": code});
+        let reply = match args {
+            Ok(args) => answer(&json!({"id": frame.id, "op": frame.op, "args": args})),
+            Err(_) => failure("invalid"),
+        };
+        let mut gateway = self.gateway.lock().map_err(|_| Error::WorkerPanicked)?;
+        match send_large(&mut gateway, &reply) {
+            Err(Error::Invalid) => send(&mut gateway, &failure("too_large")),
+            Err(Error::Json(_)) => send(&mut gateway, &failure("invalid")),
+            sent => sent,
+        }
     }
 
     pub(super) fn capture_query(&self, frame: &IpcFrame) -> Result<(), Error> {
         let capture = self.capture.as_ref().ok_or(Error::Conflict)?;
-        let args = frame
-            .args
-            .as_deref()
-            .map_or(Ok(Value::Null), |args| serde_json::from_str(args.get()))?;
-        let reply = capture
-            .queries
-            .answer(&json!({"id": frame.id, "op": frame.op, "args": args}));
-        send_large(
-            &mut *self.gateway.lock().map_err(|_| Error::WorkerPanicked)?,
-            &reply,
-        )
+        self.reply_query(frame, |request| capture.queries.answer(request))
     }
 
     pub(super) fn capture_commit(&self, source: &str) -> Result<Option<String>, Error> {

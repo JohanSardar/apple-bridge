@@ -3,7 +3,7 @@ use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell},
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Seek, SeekFrom},
@@ -114,6 +114,11 @@ struct Scan {
     cursor: i64,
     seen: BTreeSet<String>,
 }
+struct AttachmentChanges {
+    full: bool,
+    last_rowid: Option<i64>,
+    parents: BTreeMap<String, Option<String>>,
+}
 #[must_use]
 pub fn pins_readable(home: &Path) -> bool {
     fs::read(home.join("Library/Preferences/com.apple.messages.pinning.plist"))
@@ -129,9 +134,8 @@ pub struct Reader {
     pins: Option<Vec<String>>,
     pins_stamp: Option<(u64, i64, i64, u64)>,
     path: PathBuf,
-    root: PathBuf,
+    root: OnceCell<PathBuf>,
     home: PathBuf,
-    cwd_name: String,
     db: Connection,
     identity: (u64, u64),
     wal_identity: Option<u64>,
@@ -141,6 +145,8 @@ pub struct Reader {
     version: Option<i64>,
     reconciled: Option<i64>,
     last_row: i64,
+    last_attachment_rowid: Option<i64>,
+    invalidated_attachments: BTreeSet<String>,
     native_hashes: BTreeMap<String, [u8; 32]>,
     hashes: BTreeMap<String, [u8; 32]>,
     candidates: BTreeSet<String>,
@@ -189,6 +195,10 @@ impl Reader {
         let generation =
             crate::body_digest(format!("{}:{}{signature}", identity.0, identity.1).as_bytes());
         let schema_version = db.query_row("PRAGMA schema_version", [], |r| r.get(0))?;
+        let root = home
+            .join("Library/Messages/Attachments")
+            .canonicalize()
+            .map_or_else(|_| OnceCell::new(), OnceCell::from);
         Ok(Self {
             pending_scan: None,
             reconciliation_requested: false,
@@ -196,14 +206,7 @@ impl Reader {
             pins_stamp: None,
             path: path.into(),
             home: home.into(),
-            cwd_name: std::env::current_dir()
-                .ok()
-                .map(|p| {
-                    p.file_name()
-                        .map_or_else(|| "/".into(), |n| n.to_string_lossy().into_owned())
-                })
-                .unwrap_or_default(),
-            root: home.join("Library/Messages/Attachments"),
+            root,
             db,
             identity,
             wal_identity: fs::metadata(format!("{}-wal", path.display()))
@@ -215,6 +218,8 @@ impl Reader {
             version: None,
             reconciled: None,
             last_row: 0,
+            last_attachment_rowid: None,
+            invalidated_attachments: BTreeSet::new(),
             native_hashes: BTreeMap::new(),
             hashes: BTreeMap::new(),
             candidates: BTreeSet::new(),
@@ -291,11 +296,15 @@ impl Reader {
     }
     pub fn invalidate<'a>(&mut self, identities: impl IntoIterator<Item = (&'a str, &'a str)>) {
         for (collection, key) in identities {
-            self.hashes.remove(&format!("{collection}/{key}"));
-            self.native_hashes.remove(key);
-        }
-        if self.version.is_some() {
-            self.version = Some(i64::MIN);
+            if collection == "messages.attachment" {
+                self.invalidated_attachments.insert(key.into());
+            } else {
+                self.hashes.remove(&format!("{collection}/{key}"));
+                self.native_hashes.remove(key);
+                if self.version.is_some() {
+                    self.version = Some(i64::MIN);
+                }
+            }
         }
     }
     pub fn work_counts(&self) -> (u64, u64) {
@@ -497,7 +506,12 @@ impl Reader {
                 EscapeMode::Html,
             )?)
             .into();
-            if self.hashes.get(&observation.key()) != Some(&hash) {
+            if self.hashes.get(&observation.key()) != Some(&hash)
+                || (observation.collection == "messages.attachment"
+                    && self
+                        .invalidated_attachments
+                        .contains(&observation.native_key))
+            {
                 self.undo_hashes
                     .entry(observation.key())
                     .or_insert_with(|| self.hashes.get(&observation.key()).copied());
@@ -526,6 +540,7 @@ impl Reader {
         &mut self,
         batches: &mut Vec<Batch>,
         referenced: &mut BTreeSet<String>,
+        changed_messages: &mut BTreeSet<String>,
     ) -> Result<()> {
         let max: i64 =
             self.db
@@ -548,6 +563,7 @@ impl Reader {
                 }
             }
             let observations = self.messages(&rows)?;
+            self.track_changed_messages(&rows, changed_messages);
             self.batch(batches, observations, true, false);
             self.last_row = cursor;
         }
@@ -581,7 +597,8 @@ impl Reader {
     }
     pub fn poll(&mut self, reconcile: bool) -> Result<Vec<Batch>> {
         if !self.current()? {
-            let fresh = Self::open(&self.path, &self.home)?;
+            let mut fresh = Self::open(&self.path, &self.home)?;
+            fresh.invalidated_attachments = std::mem::take(&mut self.invalidated_attachments);
             let prior = std::mem::take(&mut self.hashes);
             let mut candidates = std::mem::take(&mut self.candidates);
             let changed = fresh.generation != self.generation;
@@ -597,7 +614,7 @@ impl Reader {
         }
         let pins_changed = self.refresh_pins();
         let version: i64 = self.db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
-        if self.version == Some(version) && (!reconcile || self.reconciled == Some(version)) {
+        if self.version == Some(version) && !reconcile && self.invalidated_attachments.is_empty() {
             if pins_changed {
                 let small = self.small_observations()?;
                 let observations = self.emit(small)?;
@@ -611,7 +628,6 @@ impl Reader {
         self.db.execute_batch("BEGIN")?;
         let saved_row = self.last_row;
         let saved_recoverable = self.recoverable.clone();
-        let saved_parents = self.attachment_parents.clone();
         let result = (|| {
             if self.version.is_none() {
                 self.last_row =
@@ -620,7 +636,7 @@ impl Reader {
                             r.get(0)
                         })?;
             }
-            self.scan(version, reconcile)
+            self.scan(reconcile)
         })();
         let end = self.db.execute_batch("ROLLBACK");
         if result.is_err() || end.is_err() {
@@ -640,17 +656,24 @@ impl Reader {
             }
             self.last_row = saved_row;
             self.recoverable = saved_recoverable;
-            self.attachment_parents = saved_parents;
         }
         self.undo_hashes.clear();
         self.undo_native.clear();
         end?;
-        result
+        let (batches, attachments) = result?;
+        self.commit_attachments(attachments);
+        self.version = Some(version);
+        if reconcile {
+            self.reconciled = Some(version);
+        }
+        Ok(batches)
     }
-    fn scan(&mut self, version: i64, reconcile: bool) -> Result<Vec<Batch>> {
+    fn scan(&mut self, reconcile: bool) -> Result<(Vec<Batch>, AttachmentChanges)> {
+        let full = reconcile || self.version.is_none();
         let mut batches = Vec::new();
         let mut referenced = BTreeSet::new();
-        self.inserts(&mut batches, &mut referenced)?;
+        let mut changed_messages = BTreeSet::new();
+        self.inserts(&mut batches, &mut referenced, &mut changed_messages)?;
         let recovery = if self.has("chat_recoverable_message_join", &["message_id"]) {
             self.query("SELECT DISTINCT m.guid FROM message m JOIN chat_recoverable_message_join r ON r.message_id=m.ROWID",&[])?.iter().map(|r|r.text("guid").to_string()).collect()
         } else {
@@ -665,25 +688,69 @@ impl Reader {
         )?;
         for rows in recent.chunks(128) {
             let items = self.messages(rows)?;
+            self.track_changed_messages(rows, &mut changed_messages);
             self.batch(&mut batches, items, true, false);
         }
-        let small = self.small_observations()?;
-        let parents: BTreeMap<String, String> = small
-            .iter()
-            .filter(|o| o.collection == "messages.attachment")
-            .filter_map(|o| {
-                o.data
-                    .pointer("/message_id/$ref/native_key")
-                    .and_then(Value::as_str)
-                    .map(|p| (o.native_key.clone(), p.to_string()))
-            })
-            .collect();
-        for (key, parent) in &self.attachment_parents {
-            if parents.get(key) != Some(parent) {
-                referenced.insert(parent.clone());
+        let (attachments, seen) =
+            self.refresh_small(full, changed_messages, &mut referenced, &mut batches)?;
+        self.refresh_referenced(referenced, &mut batches)?;
+        if reconcile {
+            self.reconcile(&seen, &mut batches)?;
+        }
+        Ok((batches, attachments))
+    }
+    fn track_changed_messages(&self, rows: &[Row], changed: &mut BTreeSet<String>) {
+        changed.extend(
+            rows.iter()
+                .filter(|row| self.undo_native.contains_key(row.text("guid")))
+                .map(|row| row.text("row_position").to_owned()),
+        );
+    }
+    fn refresh_small(
+        &mut self,
+        full: bool,
+        changed_messages: BTreeSet<String>,
+        referenced: &mut BTreeSet<String>,
+        batches: &mut Vec<Batch>,
+    ) -> Result<(AttachmentChanges, BTreeSet<String>)> {
+        let mut small = self.small_observations()?;
+        let mut changes = AttachmentChanges {
+            full,
+            last_rowid: self.last_attachment_rowid,
+            parents: BTreeMap::new(),
+        };
+        if self.has("attachment", &["guid"]) {
+            let (rows, last_rowid) = self.attachments(full, changed_messages)?;
+            changes.last_rowid = last_rowid;
+            for row in &rows {
+                let key = row.text("guid");
+                let parent = row
+                    .values
+                    .get("message_guid")
+                    .filter(|parent| !parent.is_empty());
+                if let Some(previous) = self
+                    .attachment_parents
+                    .get(key)
+                    .filter(|old| Some(*old) != parent)
+                {
+                    referenced.insert(previous.clone());
+                }
+                changes.parents.insert(key.to_owned(), parent.cloned());
+                small.push(self.attachment_observation(row)?);
+            }
+            if full {
+                for (key, parent) in &self.attachment_parents {
+                    if !changes.parents.contains_key(key) {
+                        referenced.insert(parent.clone());
+                    }
+                }
             }
         }
-        self.attachment_parents = parents;
+        let seen = if full {
+            small.iter().map(Observation::key).collect()
+        } else {
+            BTreeSet::new()
+        };
         let small = self.emit(small)?;
         for item in &small {
             if let Some(key) = item
@@ -694,7 +761,70 @@ impl Reader {
                 referenced.insert(key.into());
             }
         }
-        self.batch(&mut batches, small, true, false);
+        self.batch(batches, small, true, false);
+        Ok((changes, seen))
+    }
+    fn attachments(
+        &self,
+        full: bool,
+        changed_messages: BTreeSet<String>,
+    ) -> Result<(Vec<Row>, Option<i64>)> {
+        let Some(cursor) = self.last_attachment_rowid.filter(|_| !full) else {
+            let rows = self.attachment_rows("", &[])?;
+            let last_rowid = rows.first().map(|row| row.int("row_position"));
+            return Ok((rows, last_rowid));
+        };
+        let mut rows = self.attachment_rows("WHERE a.ROWID>?", &[cursor.to_string()])?;
+        let last_rowid = rows.first().map_or(cursor, |row| row.int("row_position"));
+        if self.has("message_attachment_join", &["message_id", "attachment_id"]) {
+            let messages = changed_messages.into_iter().collect::<Vec<_>>();
+            for keys in messages.chunks(128) {
+                let marks = vec!["?"; keys.len()].join(",");
+                let mut bindings = keys.to_vec();
+                bindings.push(cursor.to_string());
+                rows.extend(self.attachment_rows(
+                    &format!("WHERE a.ROWID IN (SELECT attachment_id FROM message_attachment_join WHERE message_id IN ({marks})) AND a.ROWID<=?"),
+                    &bindings,
+                )?);
+            }
+        }
+        let invalidated = self
+            .invalidated_attachments
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        for keys in invalidated.chunks(128) {
+            let marks = vec!["?"; keys.len()].join(",");
+            let mut bindings = keys.to_vec();
+            bindings.push(cursor.to_string());
+            rows.extend(self.attachment_rows(
+                &format!("WHERE a.guid IN ({marks}) AND a.ROWID<=?"),
+                &bindings,
+            )?);
+        }
+        let mut seen = BTreeSet::new();
+        rows.retain(|row| seen.insert(row.int("row_position")));
+        Ok((rows, Some(last_rowid)))
+    }
+    fn commit_attachments(&mut self, changes: AttachmentChanges) {
+        self.last_attachment_rowid = changes.last_rowid;
+        if changes.full {
+            self.attachment_parents.clear();
+        }
+        for (key, parent) in changes.parents {
+            if let Some(parent) = parent {
+                self.attachment_parents.insert(key, parent);
+            } else {
+                self.attachment_parents.remove(&key);
+            }
+        }
+        self.invalidated_attachments.clear();
+    }
+    fn refresh_referenced(
+        &mut self,
+        referenced: BTreeSet<String>,
+        batches: &mut Vec<Batch>,
+    ) -> Result<()> {
         let keys = referenced.into_iter().collect::<Vec<_>>();
         for keys in keys.chunks(128) {
             let marks = vec!["?"; keys.len()].join(",");
@@ -704,20 +834,12 @@ impl Reader {
                 false,
             )?;
             let items = self.messages(&rows)?;
-            self.batch(&mut batches, items, true, false);
+            self.batch(batches, items, true, false);
         }
-        if reconcile {
-            self.reconcile(version, &mut batches)?;
-        }
-        self.version = Some(version);
-        Ok(batches)
+        Ok(())
     }
-    fn reconcile(&mut self, version: i64, batches: &mut Vec<Batch>) -> Result<()> {
-        let mut seen: BTreeSet<String> = self
-            .small_observations()?
-            .iter()
-            .map(Observation::key)
-            .collect();
+    fn reconcile(&mut self, small: &BTreeSet<String>, batches: &mut Vec<Batch>) -> Result<()> {
+        let mut seen = BTreeSet::new();
         let mut cursor = 0;
         loop {
             let rows = self.projected(
@@ -741,12 +863,12 @@ impl Reader {
             let items = self.messages(&rows)?;
             self.batch(batches, items, false, false);
         }
-        self.finish_reconciliation(version, &seen, batches)
+        self.finish_reconciliation(&seen, small, batches)
     }
     fn finish_reconciliation(
         &mut self,
-        version: i64,
         seen: &BTreeSet<String>,
+        small: &BTreeSet<String>,
         batches: &mut Vec<Batch>,
     ) -> Result<()> {
         if !self.current()? {
@@ -756,7 +878,7 @@ impl Reader {
             .hashes
             .keys()
             .chain(self.candidates.iter())
-            .filter(|k| !seen.contains(*k))
+            .filter(|k| !seen.contains(*k) && !small.contains(*k))
             .cloned()
             .collect::<Vec<_>>();
         let mut retained = BTreeSet::new();
@@ -776,11 +898,6 @@ impl Reader {
             )?;
             retained.extend(rows.iter().map(|r| r.text("guid").to_string()));
         }
-        let final_small = self
-            .small_observations()?
-            .iter()
-            .map(Observation::key)
-            .collect::<BTreeSet<_>>();
         let mut absent = Vec::new();
         for key in missing.into_iter().collect::<BTreeSet<_>>() {
             let Some((collection, native_key)) = key.split_once('/') else {
@@ -793,7 +910,6 @@ impl Reader {
                 _ => true,
             };
             if !supported
-                || final_small.contains(&key)
                 || ((collection == "messages.message" || collection == "messages.reaction")
                     && retained.contains(native_key))
             {
@@ -812,18 +928,12 @@ impl Reader {
                 .entry(native_key.into())
                 .or_insert_with(|| self.native_hashes.get(native_key).copied());
             self.hashes.remove(&key);
+            self.candidates.remove(&key);
             self.native_hashes.remove(native_key);
         }
         self.batch(batches, absent, false, true);
         self.candidates
-            .retain(|key| !seen.contains(key) && !final_small.contains(key));
-        for item in batches
-            .last()
-            .map_or(&[][..], |b| b.observations.as_slice())
-        {
-            self.candidates.remove(&item.key());
-        }
-        self.reconciled = Some(version);
+            .retain(|key| !seen.contains(key) && !small.contains(key));
 
         Ok(())
     }
@@ -834,6 +944,9 @@ impl Reader {
         let requested = self.reconciliation_requested || request_reconciliation;
         let live = self.poll(false)?;
         self.reconciliation_requested |= requested;
+        if request_reconciliation {
+            self.reconciled = None;
+        }
         if self.reconciled == self.version {
             self.reconciliation_requested = false;
             self.pending_scan = None;
@@ -850,18 +963,35 @@ impl Reader {
             Some(scan) => scan,
             None => Scan {
                 cursor: 0,
-                seen: self
-                    .small_observations()?
-                    .iter()
-                    .map(Observation::key)
-                    .collect(),
+                seen: BTreeSet::new(),
             },
         };
         let page_start = scan.cursor;
         self.db.execute_batch("BEGIN")?;
-        let result = self.history_page(&mut scan);
+        let mut saved_candidates = None;
+        let result = (|| {
+            let (mut batches, done) = self.history_page(&mut scan)?;
+            let attachments = if done {
+                let mut referenced = BTreeSet::new();
+                let (attachments, seen) =
+                    self.refresh_small(true, BTreeSet::new(), &mut referenced, &mut batches)?;
+                self.refresh_referenced(referenced, &mut batches)?;
+                saved_candidates = Some(self.candidates.clone());
+                self.finish_reconciliation(&scan.seen, &seen, &mut batches)?;
+                Some(attachments)
+            } else {
+                None
+            };
+            Ok((batches, attachments))
+        })();
         let end = self.db.execute_batch("ROLLBACK");
-        let (mut batches, done) = match result {
+        let result = result.and_then(|(batches, attachments)| {
+            if end.is_ok() && attachments.is_some() && !self.current()? {
+                return Err(Error::Replaced);
+            }
+            Ok((batches, attachments))
+        });
+        let (batches, attachments) = match result {
             Ok(page) if end.is_ok() => page,
             failed => {
                 for (key, old) in std::mem::take(&mut self.undo_hashes) {
@@ -878,6 +1008,9 @@ impl Reader {
                         self.native_hashes.remove(&key);
                     }
                 }
+                if let Some(candidates) = saved_candidates {
+                    self.candidates = candidates;
+                }
                 self.reconciliation_requested = true;
                 scan.cursor = page_start;
                 self.pending_scan = Some(scan);
@@ -887,17 +1020,14 @@ impl Reader {
         };
         self.undo_hashes.clear();
         self.undo_native.clear();
-        if !self.current()? {
-            self.reconciliation_requested = true;
-            return Ok(batches);
-        }
-        if done {
-            self.finish_reconciliation(version, &scan.seen, &mut batches)?;
-            self.undo_hashes.clear();
-            self.undo_native.clear();
+        if let Some(attachments) = attachments {
+            self.commit_attachments(attachments);
+            self.reconciled = Some(version);
             self.reconciliation_requested = false;
-        } else {
+        } else if self.current()? {
             self.pending_scan = Some(scan);
+        } else {
+            self.reconciliation_requested = true;
         }
         Ok(batches)
     }
@@ -908,12 +1038,10 @@ impl Reader {
         if cursor < 0 {
             return Err(Error::Replaced);
         }
-        let seen = self
-            .small_observations()?
-            .iter()
-            .map(Observation::key)
-            .collect();
-        self.pending_scan = Some(Scan { cursor, seen });
+        self.pending_scan = Some(Scan {
+            cursor,
+            seen: BTreeSet::new(),
+        });
         self.reconciliation_requested = true;
         Ok(())
     }
@@ -955,13 +1083,21 @@ impl Reader {
         } else {
             PathBuf::from(value)
         };
-        let root = fs::canonicalize(&self.root)
-            .map_err(|error| std::io::Error::new(ErrorKind::PermissionDenied, error))?;
+        let root = if let Some(root) = self.root.get() {
+            root
+        } else {
+            let root = self
+                .home
+                .join("Library/Messages/Attachments")
+                .canonicalize()
+                .map_err(|error| std::io::Error::new(ErrorKind::PermissionDenied, error))?;
+            self.root.get_or_init(|| root)
+        };
         let resolved = fs::canonicalize(&path).or_else(|_| {
             let parent = path.parent().ok_or(ErrorKind::InvalidInput)?;
             fs::canonicalize(parent).map(|parent| parent.join(path.file_name().unwrap_or_default()))
         })?;
-        if resolved.starts_with(&root) && resolved != root {
+        if resolved.starts_with(root) && resolved != *root {
             Ok(resolved)
         } else {
             Err(ErrorKind::PermissionDenied.into())

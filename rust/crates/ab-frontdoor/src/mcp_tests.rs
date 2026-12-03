@@ -63,7 +63,7 @@ fn every_catalog_operation_has_an_agent_contract() -> Check {
         assert!(operation.example.is_object(), "{}", descriptor.name);
         assert_eq!(operation.scope, descriptor.scope, "{}", descriptor.name);
     }
-    assert_eq!(registry.operations.len(), catalog.len() + 9);
+    assert_eq!(registry.operations.len(), catalog.len() + 10);
     let summaries: BTreeSet<&str> = registry
         .operations
         .iter()
@@ -565,7 +565,7 @@ fn whole_item_reads_are_never_trimmed() {
             "{old}"
         );
     }
-    assert!(crate::mcp_answer::whole(
+    assert!(!crate::mcp_answer::whole(
         "apple_read",
         &input(json!({"reads": [{"operation": "notes.list"}, {"operation": "bridge.get_record"}]}))
     ));
@@ -583,7 +583,7 @@ fn whole_item_reads_are_never_trimmed() {
         "apple_read",
         &input(json!({"operation": "bridge.get_record"})),
     ) {
-        crate::mcp_answer::fit(&mut record, crate::mcp_answer::MAX_TOKENS);
+        crate::mcp_answer::fit(&mut record, crate::mcp_answer::MAX_TOKENS, true);
     }
     assert_eq!(
         record["records"][0]["data"]["plain_text"]
@@ -640,7 +640,23 @@ fn plain_requests_find_the_right_operation_first() -> Check {
         ("reply to an iMessage", "messages.reply"),
         ("read my unread messages", "messages.list_chats"),
         ("email my boss", "mail.send"),
-        ("check my inbox", "bridge.list_records/mail.message"),
+        ("check my inbox", "mail.list"),
+        ("inbox", "mail.list"),
+        ("unread emails", "mail.list"),
+        ("recent mail", "mail.list"),
+        ("emails from Ana", "mail.list"),
+        ("how to download a photo", "photos.download"),
+        ("reschedule a meeting", "calendar.update_event"),
+        ("which countries did I visit", "photos.list_places"),
+        ("find selfies", "photos.search"),
+        ("how do I archive an email", "mail.move"),
+        ("find my receipts", "mail.search"),
+        ("find the invoice", "mail.search"),
+        ("commute time", "maps.get_eta"),
+        ("transit time", "maps.get_eta"),
+        ("traffic", "maps.get_eta"),
+        ("how do I turn on DND", "focus.set"),
+        ("webcam", "capture.take_photo"),
         ("get voicemail", "bridge.list_records/voicemail.message"),
         (
             "listen to my voicemails",
@@ -674,7 +690,7 @@ fn plain_requests_find_the_right_operation_first() -> Check {
         ("search my notes for the ferry", "notes.search"),
         ("find a note about passports", "notes.search"),
         ("search my email for the invoice", "mail.search"),
-        ("find an email from Marko", "mail.search"),
+        ("find an email from Marko", "mail.list"),
         ("list my reminders", "reminders.list"),
         ("list my reminder lists", "reminders.list_lists"),
         ("check my screen time", "screentime.summary"),
@@ -686,7 +702,7 @@ fn plain_requests_find_the_right_operation_first() -> Check {
     ];
     let mut misses = Vec::new();
     for (query, wanted) in cases {
-        let (hits, _) = crate::mcp_find::find(registry, None, query);
+        let (hits, _) = crate::mcp_find::find(registry, None, query, None);
         let names: Vec<String> = hits
             .iter()
             .take(3)
@@ -871,6 +887,12 @@ fn write_only_agents_cannot_read_through_name_lookups() {
 fn record_ids_name_their_collection() -> Check {
     let registry = registry().ok_or("registry")?;
     let get = registry.find("records.get").ok_or("records.get")?;
+    assert!(get.required().contains(&"id"));
+    let status = registry.find("commands.status").ok_or("commands.status")?;
+    assert!(status.required().contains(&"command_id"));
+    for operation in [get, status] {
+        assert!(mcp_check::arguments(operation, Some(&json!({}))).is_err());
+    }
     let mut bare = json!({"id": "hdl_01M7347WK24DMMSES7G9E72B6D"});
     let bare = bare.as_object_mut().ok_or("object")?;
     mcp_check::infer_collection(get, bare);
@@ -904,6 +926,12 @@ fn looking_and_finding_rank_reads_above_capture() -> Check {
         ),
         ("read my notes", &["notes.list"]),
         ("show my notes", &["notes.list"]),
+        ("unread emails", &["mail.list"]),
+        (
+            "read my emails",
+            &["mail.get_body", "bridge.list_records/mail.message"],
+        ),
+        ("show my messages", &["messages.list_chats"]),
         (
             "how many reminder lists do I have",
             &["reminders.list_lists"],
@@ -911,7 +939,7 @@ fn looking_and_finding_rank_reads_above_capture() -> Check {
     ];
     let mut misses = Vec::new();
     for (query, wanted) in cases {
-        let (hits, _) = crate::mcp_find::find(registry, None, query);
+        let (hits, _) = crate::mcp_find::find(registry, None, query, None);
         let top: Vec<(String, bool)> = hits
             .iter()
             .take(5)
@@ -1087,6 +1115,22 @@ mod original_review {
                 let query = &input["native_query"];
                 let args = &query["args"];
                 let result = match query["op"].as_str().unwrap() {
+                    "photos.search" => {
+                        let limit = args["limit"].as_u64().unwrap();
+                        let assets: Vec<Value> = (0..limit)
+                            .map(
+                                |index| json!({"asset_id":format!("asset-{index}"),"type":"image"}),
+                            )
+                            .collect();
+                        json!({"assets":assets,"next_cursor":"next-photos"})
+                    }
+                    "photos.places" => json!({
+                        "places":[{"place":"Chicago","lat":41.88,"lon":-87.63,"asset_id":"asset-0"}],
+                        "complete":true
+                    }),
+                    "photos.preview" => {
+                        json!({"image_base64":STANDARD.encode(b"preview-img"),"mime_type":"image/jpeg"})
+                    }
                     "photos.get" => json!({"type":"image", "width":20, "height":10}),
                     "photos.fetch" if args["transfer_id"].is_null() => {
                         assert_eq!(args["rendition"], "display");
@@ -1110,7 +1154,8 @@ mod original_review {
         }
     }
     #[tokio::test]
-    async fn photos_show_allows_read_only_display_and_refuses_save() {
+    #[allow(clippy::too_many_lines)]
+    async fn photo_search_and_display_work_with_read_only_access() {
         let identity = Arc::new(Expiring(None));
         let principal = identity.authenticate("synthetic").unwrap();
         let store = Arc::new(Quiet);
@@ -1180,6 +1225,33 @@ mod original_review {
             let tools = listing["result"]["tools"].as_array().unwrap();
             assert!(tools.iter().any(|tool| tool["name"] == "photos_show"));
             assert!(!tools.iter().any(|tool| tool["name"] == "apple_change"));
+            for (arguments, expected) in [(json!({}), 8), (json!({"limit": 20}), 20)] {
+                let found = request(
+                    "tools/call",
+                    json!({"name":"photos_find","arguments":arguments}),
+                )
+                .await;
+                let result = &found["result"];
+                assert_eq!(
+                    result["structuredContent"]["photos"]
+                        .as_array()
+                        .map(Vec::len),
+                    Some(expected)
+                );
+                assert_eq!(result["structuredContent"]["next_cursor"], "next-photos");
+                assert_eq!(
+                    result["content"].as_array().map(Vec::len),
+                    Some(expected + 1)
+                );
+            }
+            let places = request(
+                "tools/call",
+                json!({"name":"photos_find","arguments":{"places":true}}),
+            )
+            .await;
+            let place = &places["result"]["structuredContent"]["places"][0];
+            assert_eq!(place["lat"], 41.88);
+            assert_eq!(place["lon"], -87.63);
             let show = |arguments| {
                 request(
                     "tools/call",
@@ -1632,6 +1704,7 @@ fn the_tool_list_names_every_operation_an_agent_may_run() -> Check {
     for wanted in [
         "notes.search",
         "mail.search",
+        "mail.list",
         "reminders.list",
         "screentime.summary",
     ] {

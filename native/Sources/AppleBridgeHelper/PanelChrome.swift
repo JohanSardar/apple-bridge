@@ -139,16 +139,15 @@ enum ScreenGeometry {
         }
     }
 
-    static var settingsWindow: CGRect? {
-        windows().filter { $0.owner == "System Settings" }.map(\.frame).max { $0.width * $0.height < $1.width * $1.height }
+    static func settingsWindow(in windows: [Window]) -> CGRect? {
+        windows.filter { $0.owner == "System Settings" }.map(\.frame).max { $0.width * $0.height < $1.width * $1.height }
     }
 
-    static var dialogShowing: Bool {
-        let all = windows()
-        let settings = all.filter { $0.owner == "System Settings" }
-        let system = all.contains { window in
+    static func dialogShowing(in windows: [Window]) -> Bool {
+        let settings = windows.filter { $0.owner == "System Settings" }
+        let system = windows.contains { window in
             let name = window.owner.lowercased()
-            return name.contains("securityagent") || name.contains("coreautha") || name.contains("localauthentication") || name.contains("usernotificationcenter")
+            return name.contains("securityagent") || name.contains("coreautha") || name.contains("localauthentication")
         }
         return system || settings.count > 1
     }

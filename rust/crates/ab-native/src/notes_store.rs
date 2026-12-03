@@ -566,12 +566,20 @@ impl Projection<'_> {
         let locked = number(row, "ZISPASSWORDPROTECTED") != 0.0;
         let (recent, read_only) = flags(folder, self.folders);
         let mut data = json!({"folder_id":reference(folder_key),"title":data_value(row,"ZTITLE1",json!("")),"locked":locked,"plain_text":"","attachments":[],"content_status":if locked{"locked"}else{"offloaded"},"editable":"none","recently_deleted":recent,"read_only":read_only});
-        for (native, field) in [
-            ("ZCREATIONDATE1", "created_at"),
-            ("ZMODIFICATIONDATE1", "modified_at"),
+        for (date, field) in [
+            (
+                ["ZCREATIONDATE3", "ZCREATIONDATE1"]
+                    .into_iter()
+                    .find_map(|key| row.get(key).and_then(Value::as_f64)),
+                "created_at",
+            ),
+            (
+                row.get("ZMODIFICATIONDATE1").and_then(Value::as_f64),
+                "modified_at",
+            ),
         ] {
-            if row.contains_key(native) {
-                data[field] = json!(capture::timestamp(number(row, native) + 978_307_200.0)?);
+            if let Some(date) = date {
+                data[field] = json!(capture::timestamp(date + 978_307_200.0)?);
             }
         }
         if let Some(pinned) = row.get("ZISPINNED").and_then(Value::as_f64)
@@ -689,6 +697,9 @@ impl Projection<'_> {
         folder_state: &Value,
     ) -> Result<String> {
         let mut value = json!({"key":text(row,"ZIDENTIFIER"),"title":data["title"],"locked":data["locked"],"pinned":number(row,"ZISPINNED"),"body_digest":digest,"generation":self.uuid,"folder_state":folder_state});
+        if let Some(created_at) = data.get("created_at") {
+            value["created_at"] = created_at.clone();
+        }
         let owners = ["ZNOTE", "ZNOTE1"]
             .iter()
             .filter(|v| self.columns.contains(**v))

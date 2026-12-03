@@ -29,7 +29,7 @@ pub(crate) const BLOB_READ: &str = "blobs.read";
 pub(crate) const BLOB_STAGE: &str = "blobs.stage";
 pub(crate) const USAGE_SUMMARY: &str = "usage.summary";
 pub(crate) const CALENDARS: &str = "calendar.calendars";
-pub(crate) const PHOTOS_FIND_MAX: u64 = 30;
+pub(crate) const PHOTOS_FIND_MAX: u64 = 20;
 pub(crate) const BY_TITLE: &[&str] = &[
     "reminders.complete",
     "reminders.uncomplete",
@@ -200,6 +200,30 @@ fn search_operations() -> Vec<AgentOperation> {
             "Find mail messages whose sender, subject or text contains these words.",
             "invoice",
         ),
+        AgentOperation {
+            name: crate::mcp_names::MAIL_LIST.into(),
+            public: crate::mcp_names::MAIL_LIST.into(),
+            domain: "mail".into(),
+            kind: OperationKind::Read,
+            changes: false,
+            scope: "mail:read".into(),
+            summary: "List recent mail, optionally by unread state, mailbox or sender.".into(),
+            detail: "Newest first. Use YYYY-MM-DD, RFC 3339, or a local time on the Mac.".into(),
+            returns: "items with sender, mailbox, date, snippet and attachment flag, plus page.".into(),
+            arguments: json!({"type":"object","additionalProperties":false,"properties":{
+                "unread":{"type":"boolean","description":"True for unread only, false for read only."},
+                "mailbox":{"type":"string","minLength":1,"description":"Mailbox name or ID, case-insensitive."},
+                "from":{"type":"string","minLength":1,"description":"Part of a sender name or address."},
+                "since":{"type":"string","description":"On or after this date or timestamp."},
+                "until":{"type":"string","description":"Before this date or timestamp."},
+                "limit":{"type":"integer","minimum":1,"maximum":100,"description":"Items per page. Default 20."},
+                "offset":{"type":"integer","minimum":0,"description":"Offset from page.next."}
+            },"required":[]}),
+            example: json!({"unread":true,"mailbox":"Inbox"}),
+            version: VersionRule::None,
+            unavailable: None,
+            annotations: json!({"readOnlyHint":true,"openWorldHint":false}),
+        },
         AgentOperation {
             name: crate::mcp_names::NOTES_GET.into(),
             public: crate::mcp_names::NOTES_GET.into(),
@@ -496,7 +520,7 @@ impl Registry {
             add(operation);
         }
         let words = lower.replace(['.', '_', '-', '/'], " ");
-        let (hits, _) = crate::mcp_find::find(self, principal, &words);
+        let (hits, _) = crate::mcp_find::find(self, principal, &words, None);
         for hit in hits {
             if let crate::mcp_find::Hit::Operation(operation) = hit {
                 add(operation);

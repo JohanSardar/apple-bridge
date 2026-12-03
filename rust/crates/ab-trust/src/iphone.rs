@@ -5,6 +5,48 @@ use hmac::{Hmac, Mac};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashSet, VecDeque},
+    time::{Duration, Instant},
+};
+
+const REPLAY_WINDOW: Duration = Duration::from_secs(120);
+const REPLAY_CAPACITY: usize = 16_384;
+type ReplayKey = (String, [u8; 32]);
+
+#[derive(Debug, Default)]
+pub(crate) struct ReplayCache {
+    signatures: HashSet<ReplayKey>,
+    accepted: VecDeque<(Instant, ReplayKey)>,
+}
+
+impl ReplayCache {
+    fn record(&mut self, device: &str, signature: &Signature) -> Result<(), Error> {
+        let now = Instant::now();
+        while self
+            .accepted
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= REPLAY_WINDOW)
+        {
+            if let Some((_, key)) = self.accepted.pop_front() {
+                self.signatures.remove(&key);
+            }
+        }
+        let key = (
+            device.to_owned(),
+            Sha256::digest(signature.to_bytes()).into(),
+        );
+        if self.signatures.contains(&key) {
+            return Err(Error::Unauthorized);
+        }
+        if self.signatures.len() >= REPLAY_CAPACITY {
+            return Err(Error::Unavailable);
+        }
+        self.signatures.insert(key.clone());
+        self.accepted.push_back((now, key));
+        Ok(())
+    }
+}
 
 fn byte_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
@@ -105,14 +147,13 @@ fn encryption_key(phone: &Principal) -> Result<[u8; 32], Error> {
     .try_into()
     .map_err(|_| Error::Invalid)
 }
-fn verify(key: &[u8], message: &[u8], signature: &str) -> Result<(), Error> {
+fn verify(key: &[u8], message: &[u8], signature: &str) -> Result<Signature, Error> {
     let key = VerifyingKey::from_bytes(key.try_into().map_err(|_| Error::Unauthorized)?)
         .map_err(|_| Error::Unauthorized)?;
-    key.verify_strict(
-        message,
-        &Signature::from_slice(&decode(signature)?).map_err(|_| Error::Unauthorized)?,
-    )
-    .map_err(|_| Error::Unauthorized)
+    let signature = Signature::from_slice(&decode(signature)?).map_err(|_| Error::Unauthorized)?;
+    key.verify_strict(message, &signature)
+        .map_err(|_| Error::Unauthorized)?;
+    Ok(signature)
 }
 impl Authority {
     pub fn seal_iphone(
@@ -216,8 +257,12 @@ impl Authority {
             let key = decode(pair.key.as_deref().ok_or(Error::Unauthorized)?)?;
             let mut mac = Hmac::<Sha256>::new_from_slice(&key).map_err(|_| Error::Invalid)?;
             mac.update(&message);
-            mac.verify_slice(&decode(&req.proof)?)
-                .map_err(|_| Error::Unauthorized)?;
+            if let Err(error) = decode(&req.proof)
+                .and_then(|proof| mac.verify_slice(&proof).map_err(|_| Error::Unauthorized))
+            {
+                raw["attempts"] = (pair.attempts + 1).into();
+                return Ok(Err(error));
+            }
             let id = format!("iphone:{}", ulid::Ulid::new());
             let mut response = Hmac::<Sha256>::new_from_slice(&key).map_err(|_| Error::Invalid)?;
             response.update(&pair_response_message(
@@ -249,12 +294,12 @@ impl Authority {
                 jiff::Timestamp::now().to_string().into(),
             );
             d.principals.push(p);
-            Ok(Device {
+            Ok(Ok(Device {
                 id,
                 gateway_key,
                 pair_proof,
-            })
-        })
+            }))
+        })?
     }
     pub fn verify_iphone(&self, path: &str, req: &Request) -> Result<(Principal, Vec<u8>), Error> {
         let p = self.principal(&req.device_id)?;
@@ -270,11 +315,15 @@ impl Authority {
                 .ok_or(Error::Unauthorized)?,
         )?;
         let payload = decode(&req.payload)?;
-        verify(
+        let signature = verify(
             &key,
             &request_message(path, req.at, &payload),
             &req.signature,
         )?;
+        self.iphone_replays
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .record(&p.id, &signature)?;
         Ok((p, payload))
     }
     pub fn verify_iphone_upload(
@@ -299,7 +348,7 @@ impl Authority {
             .map_err(|_| Error::Unauthorized)?
             .try_into()
             .map_err(|_| Error::Unauthorized)?;
-        if (crate::decision_now().as_second() - at).abs() > 60 {
+        if crate::decision_now().as_second().abs_diff(at) > 60 {
             return Err(Error::Unauthorized);
         }
         let phone = self.principal(device)?;
@@ -313,11 +362,15 @@ impl Authority {
                 .and_then(serde_json::Value::as_str)
                 .ok_or(Error::Unauthorized)?,
         )?;
-        verify(
+        let signature = verify(
             &key,
             &upload_message(path, &phone.id, at, length, &digest),
             signature,
         )?;
+        self.iphone_replays
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .record(&phone.id, &signature)?;
         Ok(UploadAuthorization { length, digest })
     }
     pub fn iphones(&self) -> Result<Vec<Device>, Error> {

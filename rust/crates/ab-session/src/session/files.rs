@@ -538,6 +538,9 @@ fn search_items(roots: &[PathBuf], output: &[u8]) -> Vec<Value> {
 fn search(probe: &dyn Probe, args: &Value) -> Result<Value, String> {
     let predicate = search_predicate(args).map_err(str::to_owned)?;
     let roots = roots(probe).map_err(|refusal| refusal.code)?;
+    if roots.is_empty() {
+        return Ok(json!({"items": []}));
+    }
     let output = run_mdfind(&roots, &predicate).map_err(str::to_owned)?;
     Ok(json!({"items": search_items(&roots, &output)}))
 }

@@ -90,8 +90,12 @@ pub fn walk(root: &Path, attribute: &dyn Fn(&Path, &str) -> Option<Vec<u8>>) -> 
             if metadata.file_type().is_symlink() {
                 continue;
             }
+            let Some(key) = path.to_str() else {
+                walk.complete = false;
+                continue;
+            };
+            let key = key.to_owned();
             let name = item.file_name().to_string_lossy().into_owned();
-            let key = path.to_str().ok_or(Error::Corrupt)?.to_owned();
             let relative = key
                 .strip_prefix(&root_text)
                 .and_then(|rest| rest.strip_prefix('/'))

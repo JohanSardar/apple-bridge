@@ -117,6 +117,11 @@ impl Service {
         Ok(principal.visibility())
     }
 
+    pub fn list_mail(&self, principal: &Principal, query: &Value) -> Result<Value, Error> {
+        let visibility = self.read_visibility(principal, "mail:read")?;
+        decode(&self.store.read_model(&visibility, "mail.list", query)?)
+    }
+
     fn all_records(
         &self,
         visibility: &Visibility,

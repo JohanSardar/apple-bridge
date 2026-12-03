@@ -85,9 +85,11 @@ fn strings(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|part| (*part).to_owned()).collect()
 }
 
-fn with(mut head: Vec<String>, tail: Vec<String>) -> Vec<String> {
-    head.extend(tail);
-    head
+fn with_stdio(parts: &[&str], argv: Vec<String>) -> Vec<String> {
+    let mut command = strings(parts);
+    command.push("--".into());
+    command.extend(argv);
+    command
 }
 
 fn user_home() -> PathBuf {
@@ -128,10 +130,7 @@ fn setup(client: LinkClient, name: &str, scope: LinkScope, launch: &Launch) -> O
             program: "claude",
             title: "Claude Code",
             install: "https://code.claude.com",
-            add: with(
-                strings(&["mcp", "add", "--scope", scope.as_str(), name, "--"]),
-                argv,
-            ),
+            add: with_stdio(&["mcp", "add", "--scope", scope.as_str(), name], argv),
             remove: strings(&["mcp", "remove", "--scope", scope.as_str(), name]),
             get: strings(&["mcp", "get", name]),
         }),
@@ -139,7 +138,7 @@ fn setup(client: LinkClient, name: &str, scope: LinkScope, launch: &Launch) -> O
             program: "codex",
             title: "Codex",
             install: "https://developers.openai.com/codex",
-            add: with(strings(&["mcp", "add", name, "--"]), argv),
+            add: with_stdio(&["mcp", "add", name], argv),
             remove: strings(&["mcp", "remove", name]),
             get: strings(&["mcp", "get", name]),
         }),
@@ -147,7 +146,7 @@ fn setup(client: LinkClient, name: &str, scope: LinkScope, launch: &Launch) -> O
             program: "gemini",
             title: "Gemini CLI",
             install: "https://github.com/google-gemini/gemini-cli",
-            add: with(strings(&["mcp", "add", "--scope", "user", name]), argv),
+            add: with_stdio(&["mcp", "add", "--scope", "user", name], argv),
             remove: strings(&["mcp", "remove", "--scope", "user", name]),
             get: Vec::new(),
         }),
@@ -574,39 +573,78 @@ impl Added {
     }
 }
 
-fn ours(text: &str, launch: &Launch) -> bool {
-    text.contains(&launch.command)
-        || text.contains("/bin/bridge")
-        || (text.contains("/mcp") && (text.contains("127.0.0.1:") || text.contains("localhost:")))
+fn ours(command: &str, launch: &Launch) -> bool {
+    command == launch.command
+        || Path::new(command).ends_with(".applebridge/bin/bridge")
+        || Path::new(command).ends_with(".applebridge/Apple Bridge.app/Contents/MacOS/bridge")
 }
 
-fn add_with_tool(tool: &Tool, name: &str, launch: &Launch, deadline: &Deadline) -> Outcome<Added> {
+fn tool_field<'a>(details: &'a str, name: &str) -> Option<&'a str> {
+    details.lines().find_map(|line| {
+        let (key, value) = line.trim().split_once(':')?;
+        key.eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+fn add_with_tool(
+    tool: &Tool,
+    name: &str,
+    launch: &Launch,
+    legacy_url: Option<&str>,
+    deadline: &Deadline,
+) -> Outcome<Added> {
     let phase = |what: String| Phase {
         what,
         confirmed: format!("not known whether {} saved {name}", tool.title),
     };
     let adding = phase(format!("adding {name} to {}", tool.title));
-    let (success, text) = run_bounded(tool, &tool.add, deadline, &adding)?;
-    if success {
-        return Ok(Added::New);
-    }
-    if !text.contains("already exists") || tool.get.is_empty() {
-        return Err(Failure::new(
+    let checking = phase(format!("checking {name} in {}", tool.title));
+    let add = || run_bounded(tool, &tool.add, deadline, &adding);
+    let get = || run_bounded(tool, &tool.get, deadline, &checking);
+    let add_failure = |text: &str| {
+        Failure::new(
             Reason::ApiError,
             format!("{} didn't add the server.", tool.title),
         )
-        .remote(tool.title, text.trim()));
+        .remote(tool.title, text.trim())
+    };
+    let (success, details) = if tool.program == "codex" {
+        let (success, details) = get()?;
+        if !success && details.contains(&format!("No MCP server named '{name}' found")) {
+            let (success, text) = add()?;
+            return if success {
+                Ok(Added::New)
+            } else {
+                Err(add_failure(&text))
+            };
+        }
+        (success, details)
+    } else {
+        let (success, text) = add()?;
+        if success {
+            return Ok(Added::New);
+        }
+        if !text.contains("already exists") || tool.get.is_empty() {
+            return Err(add_failure(&text));
+        }
+        get()?
+    };
+    if !success {
+        return Err(Failure::new(
+            Reason::ApiError,
+            format!("{} couldn't inspect {name}.", tool.title),
+        )
+        .remote(tool.title, details.trim()));
     }
-    let (_, details) = run_bounded(
-        tool,
-        &tool.get,
-        deadline,
-        &phase(format!("checking {name} in {}", tool.title)),
-    )?;
-    if details.contains(&launch.command) && launch.args.iter().all(|arg| details.contains(arg)) {
+    let command = tool_field(&details, "command");
+    let arguments = tool_field(&details, "args");
+    if command == Some(&launch.command) && arguments == Some(&launch.args.join(" ")) {
         return Ok(Added::Already);
     }
-    if !ours(&details, launch) {
+    let owned_stdio = command.is_some_and(|command| ours(command, launch))
+        && arguments.is_some_and(|args| args.split_whitespace().next() == Some("mcp"));
+    let owned_http = legacy_url.is_some_and(|url| tool_field(&details, "url") == Some(url));
+    if !owned_stdio && !owned_http {
         return Err(Failure::new(
             Reason::Conflict,
             format!(
@@ -619,21 +657,24 @@ fn add_with_tool(tool: &Tool, name: &str, launch: &Launch, deadline: &Deadline) 
             ["bridge", "link", tool.program, "--name", "<NAME>"],
         ));
     }
-    run_bounded(
+    let (removed, text) = run_bounded(
         tool,
         &tool.remove,
         deadline,
         &phase(format!("replacing the old {name} in {}", tool.title)),
     )?;
-    let (success, text) = run_bounded(tool, &tool.add, deadline, &adding)?;
+    if !removed {
+        return Err(Failure::new(
+            Reason::ApiError,
+            format!("{} didn't remove the old {name} server.", tool.title),
+        )
+        .remote(tool.title, text.trim()));
+    }
+    let (success, text) = add()?;
     if success {
         Ok(Added::Updated)
     } else {
-        Err(Failure::new(
-            Reason::ApiError,
-            format!("{} didn't add the server.", tool.title),
-        )
-        .remote(tool.title, text.trim()))
+        Err(add_failure(&text))
     }
 }
 
@@ -700,28 +741,25 @@ fn read_config(file: &File, name: &str) -> Outcome<Config> {
 }
 
 fn write_config(path: &Path, config: &Config) -> Outcome {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
+    let target = path.is_symlink().then(|| path.canonicalize()).transpose()?;
+    let path = target.as_deref().unwrap_or(path);
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(directory)?;
     let mode = std::fs::metadata(path).map_or(0o600, |meta| meta.permissions().mode() & 0o777);
-    let temporary = directory.join(format!(
-        ".{}.bridge-{}",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
-    ));
     let mut text = config.header.clone();
     text.push_str(&serde_json::to_string_pretty(&config.values)?);
     text.push('\n');
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&temporary)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))
-        .and_then(|()| std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(mode)))
-        .and_then(|()| std::fs::rename(&temporary, path));
+    let written = (|| {
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        std::io::Write::write_all(&mut temporary, text.as_bytes())?;
+        temporary
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+        temporary.persist(path)?;
+        Ok::<(), std::io::Error>(())
+    })();
     if let Err(error) = written {
-        let _ = std::fs::remove_file(&temporary);
         return Err(Failure::new(
             Reason::PermissionDenied,
             format!("Can't save {}.", path.display()),
@@ -731,7 +769,27 @@ fn write_config(path: &Path, config: &Config) -> Outcome {
     Ok(())
 }
 
-fn add_to_file(file: &File, name: &str, launch: &Launch) -> Outcome<Added> {
+fn owns_config(entry: &Value, launch: &Launch, legacy_url: Option<&str>) -> bool {
+    let owned_stdio = if let Some(argv) = entry["command"].as_array() {
+        argv.first()
+            .and_then(Value::as_str)
+            .is_some_and(|command| ours(command, launch))
+            && argv.get(1).and_then(Value::as_str) == Some("mcp")
+    } else {
+        entry["command"]
+            .as_str()
+            .is_some_and(|command| ours(command, launch))
+            && entry["args"].get(0).and_then(Value::as_str) == Some("mcp")
+    };
+    owned_stdio || legacy_url.is_some_and(|url| entry["url"].as_str() == Some(url))
+}
+
+fn add_to_file(
+    file: &File,
+    name: &str,
+    launch: &Launch,
+    legacy_url: Option<&str>,
+) -> Outcome<Added> {
     let mut config = read_config(file, name)?;
     let section = config
         .values
@@ -749,7 +807,7 @@ fn add_to_file(file: &File, name: &str, launch: &Launch) -> Outcome<Added> {
     };
     let added = match servers.get(name) {
         Some(existing) if existing == &file.entry => return Ok(Added::Already),
-        Some(existing) if !ours(&existing.to_string(), launch) => {
+        Some(existing) if !owns_config(existing, launch, legacy_url) => {
             return Err(Failure::new(
                 Reason::Conflict,
                 format!(
@@ -891,17 +949,19 @@ pub async fn link(home: &Path, args: &LinkArgs) -> Outcome {
         }
         Modes::get().require_native_interaction("the agent connection", &retry)?;
     }
-    let running = gateway::running_address(home).await.is_ok();
+    let address = gateway::running_address(home).await.ok();
+    let running = address.is_some();
+    let legacy_url = address.as_deref().map(gateway::mcp_address);
     let (title, added, after, place) = match &setup {
         Setup::Tool(tool) => (
             tool.title,
-            add_with_tool(tool, name, &launch, &deadline)?,
+            add_with_tool(tool, name, &launch, legacy_url.as_deref(), &deadline)?,
             "",
             shown(tool.program, &tool.add),
         ),
         Setup::File(file) => (
             file.title,
-            add_to_file(file, name, &launch)?,
+            add_to_file(file, name, &launch, legacy_url.as_deref())?,
             file.after,
             file.path.display().to_string(),
         ),

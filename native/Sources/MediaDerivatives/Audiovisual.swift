@@ -138,6 +138,7 @@ extension MediaDerivatives {
             guard let buffer = output.copyNextSampleBuffer() else { break }
             guard let block = CMSampleBufferGetDataBuffer(buffer) else { throw MediaFailure.decode }
             let count = CMBlockBufferGetDataLength(block) / MemoryLayout<Float>.size
+            if count == 0 { continue }
             var values = [Float](repeating: 0, count: count)
             let status = values.withUnsafeMutableBytes { raw in CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: raw.count, destination: raw.baseAddress!) }
             guard status == kCMBlockBufferNoErr else { throw MediaFailure.decode }

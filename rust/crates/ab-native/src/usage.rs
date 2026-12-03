@@ -109,14 +109,8 @@ fn data_bytes(value: &Value) -> Result<Box<serde_json::value::RawValue>> {
     )?)?)
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn timestamp(time: f64) -> Result<jiff::Timestamp> {
-    if !time.is_finite() || !(-1e12..1e12).contains(&time) {
-        return Err(Error::Time);
-    }
-    let seconds = time.floor() as i64;
-    let nanos = ((time - time.floor()) * 1e9).round() as i32;
-    jiff::Timestamp::new(seconds, nanos).map_err(|_| Error::Time)
+    crate::capture::rounded_timestamp(time).ok_or(Error::Time)
 }
 fn stamp(time: f64) -> Result<String> {
     let t = timestamp(time)?;
@@ -243,6 +237,12 @@ pub fn records(
         if mac && LOCKS.contains(&e.bundle.as_str()) {
             if e.starting && state.current.is_some() && state.locked_at.is_none() {
                 state.locked_at = Some(e.time);
+            } else if !e.starting && state.locked_at.is_some() {
+                state.close(e.time)?;
+                if let Some(current) = state.current.as_mut() {
+                    current.time = e.time;
+                }
+                state.locked_at = None;
             }
             continue;
         }

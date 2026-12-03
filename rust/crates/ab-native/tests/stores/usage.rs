@@ -58,6 +58,30 @@ fn equal(a: &serde_json::Value, b: &serde_json::Value) -> bool {
 }
 
 #[test]
+fn unlock_resumes_the_previous_app_and_keeps_the_locked_time_clipped() {
+    let input = [
+        (0.0, true, "example.editor"),
+        (10.0, true, "loginwindow"),
+        (30.0, false, "loginwindow"),
+        (39.999_999_999_9, false, "example.editor"),
+    ]
+    .map(|(time, starting, bundle)| InFocusEvent {
+        time,
+        starting,
+        bundle: bundle.into(),
+    });
+    let records = usage::records(&input, "synthetic", true, "UTC", &[]).unwrap();
+    let record = records.values().next().unwrap();
+    assert_eq!(record["latest_event_at"], "1970-01-01T00:00:40.000Z");
+    assert!((record["seconds_estimated"].as_f64().unwrap() - 20.0).abs() < 1e-8);
+    assert!((record["clipped_seconds"].as_f64().unwrap() - 20.0).abs() < 1e-8);
+    assert_eq!(
+        ab_native::capture::timestamp(input[3].time).unwrap(),
+        "1970-01-01T00:00:40.000Z"
+    );
+}
+
+#[test]
 fn concurrent_checkpoint_preparations_cannot_commit_out_of_order() {
     use ab_native::usage::{Context, Reader};
     let root = std::env::temp_dir().join(format!(

@@ -23,6 +23,10 @@ public final class NativeWire: @unchecked Sendable {
         guard setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0 else { throw SourceFailure.unavailable }
     }
 
+    func shutdown() {
+        _ = Darwin.shutdown(descriptor, SHUT_RDWR)
+    }
+
     public func receive() throws -> JSON {
         let header = try read(4)
         let length = header.reduce(0) { ($0 << 8) | Int($1) }
@@ -71,8 +75,14 @@ public final class NativeWire: @unchecked Sendable {
         }
     }
 
+    public static func encode(_ value: JSON) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        return try encoder.encode(value)
+    }
+
     public func send(_ value: JSON, limit: Int = maximumFrame) throws {
-        let body = try JSONEncoder().encode(value)
+        let body = try Self.encode(value)
         guard !body.isEmpty, body.count <= limit else { throw SourceFailure.invalid }
         var length = UInt32(body.count).bigEndian
         var bytes = withUnsafeBytes(of: &length) { Data($0) }

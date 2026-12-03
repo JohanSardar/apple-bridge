@@ -13,6 +13,7 @@ pub(super) fn validate_query(operation: &str, query: &Value) -> Result<()> {
         "calendar.range" => "start end calendars time_zone text",
         "contacts.lookup" => "q limit name handle",
         "contacts.list" => "group sort display_order",
+        "mail.list" => "unread mailbox from since until limit offset",
         "notes.list" => "folder sort time_zone limit offset",
         "health.summary" => "period date time_zone device_id",
         "replica.status" | "sources.status" => "",

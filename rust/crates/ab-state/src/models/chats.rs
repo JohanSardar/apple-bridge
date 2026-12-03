@@ -2,6 +2,7 @@ use super::{
     Connection, ErrorCode, Record, Result, Sql, Value, Visibility, b, data, edge, handle, json,
     kind, limit, list, normalize, one, params, pin_text, s, text, token, visible,
 };
+use rusqlite::OptionalExtension;
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn chats(db: &Connection, visibility: &Visibility, query: &Value) -> Result<Value> {
@@ -164,13 +165,15 @@ fn summary(db: &Connection, visibility: &Visibility, record: &Record) -> Result<
         s(&fields, "display_name").to_owned()
     };
     let mut last = Value::Null;
-    let activity = list(
-        db,
-        "SELECT m.payload FROM activity_by_chat a JOIN msg_by_chat m ON m.id=a.message_id WHERE a.chat_id=? ORDER BY a.at DESC,a.id DESC LIMIT 1",
-        &[text(id)],
-    )?;
-    if let Some(m) = activity.first() {
-        let md = data(m)?;
+    let activity = db
+        .prepare_cached(
+            "SELECT a.id,cast(m.payload AS BLOB) FROM activity_by_chat a JOIN msg_by_chat m ON m.id=a.message_id WHERE a.chat_id=? ORDER BY a.at DESC,a.id DESC LIMIT 1",
+        )?
+        .query_row([id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)))
+        .optional()?;
+    if let Some((aid, payload)) = activity {
+        let m: Record = serde_json::from_slice(&payload)?;
+        let md = data(&m)?;
         let mut preview = json!({"kind":"text"});
         if !s(&md, "text").is_empty() {
             preview["text"] = md["text"].clone();
@@ -207,7 +210,6 @@ fn summary(db: &Connection, visibility: &Visibility, record: &Record) -> Result<
                 preview["attachment_kinds"] = json!(kinds);
             }
         }
-        let aid:String=db.query_row("SELECT id FROM activity_by_chat WHERE chat_id=? AND message_id=? ORDER BY at DESC,id DESC LIMIT 1",params![id,m.id.as_str()],|record|record.get(0))?;
         if aid != m.id.as_str() {
             let rd = data(&one(db, "messages.reaction", &aid)?)?;
             let k = s(&rd, "kind");

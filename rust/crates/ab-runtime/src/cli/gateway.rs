@@ -217,12 +217,13 @@ fn spawn_gateway(launch: &Launch<'_>) -> Outcome<std::process::Child> {
             .row("Detail", ui::clean(&error.to_string()))
     };
     let executable = std::env::current_exe().map_err(spawn_failed)?;
-    let log = crate::gateway_lifetime::open_log(&log_file(launch.home))?;
+    let home = launch.home.canonicalize().map_err(spawn_failed)?;
+    let log = crate::gateway_lifetime::open_log(&log_file(&home))?;
     let mut command = Command::new("/usr/bin/nohup");
     command
         .arg(executable)
         .args(["start", "--role", "gateway", "--home"])
-        .arg(launch.home)
+        .arg(&home)
         .args(["--api-addr", launch.api, "--peer-addr", launch.peer])
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
@@ -232,7 +233,7 @@ fn spawn_gateway(launch: &Launch<'_>) -> Outcome<std::process::Child> {
         command.args(["--helper-app", launch.helper]);
     }
     let child = command.spawn().map_err(spawn_failed)?;
-    ab_trust::atomic_write(&pid_file(launch.home), child.id().to_string().as_bytes())?;
+    ab_trust::atomic_write(&pid_file(&home), child.id().to_string().as_bytes())?;
     Ok(child)
 }
 
@@ -255,7 +256,20 @@ async fn wait_until_healthy(
             }
             return Err(failure.then("Try again after fixing the cause", ["bridge", "up"]));
         }
-        if healthy(address).await {
+        let bound_address = if address.ends_with(":0") {
+            if lock_held(home) {
+                load_config(home)?
+                    .map(|config| config.api_address)
+                    .filter(|address| !address.ends_with(":0"))
+            } else {
+                None
+            }
+        } else {
+            Some(address.to_owned())
+        };
+        if let Some(bound_address) = bound_address
+            && healthy(&bound_address).await
+        {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -521,12 +535,21 @@ pub async fn up(home: &Path, args: &UpArgs) -> Outcome {
 }
 
 pub fn started_by_up(pid: &str, home: &Path) -> bool {
+    let supplied_home = format!(" --home {} ", home.display());
+    let canonical_home = home
+        .canonicalize()
+        .ok()
+        .map(|path| format!(" --home {} ", path.display()));
     Command::new("ps")
-        .args(["-p", pid, "-o", "command="])
+        .args(["-ww", "-p", pid, "-o", "command="])
         .output()
         .is_ok_and(|output| {
             let command = String::from_utf8_lossy(&output.stdout);
-            command.contains(" start ") && command.contains(&*home.to_string_lossy())
+            command.contains(" start ")
+                && (canonical_home
+                    .as_ref()
+                    .is_some_and(|home| command.contains(home))
+                    || command.contains(&supplied_home))
         })
 }
 

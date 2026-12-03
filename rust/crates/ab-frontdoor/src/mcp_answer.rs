@@ -65,7 +65,7 @@ const WHOLE: &[&str] = &[
     "notes.get",
 ];
 
-fn whole_operation(name: &str) -> bool {
+pub(crate) fn whole_operation(name: &str) -> bool {
     WHOLE.contains(&crate::mcp_registry::internal_name(name).as_str())
 }
 
@@ -77,13 +77,6 @@ pub(crate) fn whole(tool: &str, input: &Map<String, Value>) -> bool {
         .get("operation")
         .and_then(Value::as_str)
         .is_some_and(whole_operation)
-        || input
-            .get("reads")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|read| read["operation"].as_str())
-            .any(whole_operation)
 }
 
 pub(crate) fn budget(tool: &str, input: &Map<String, Value>) -> usize {
@@ -204,6 +197,11 @@ pub(crate) fn upstream_cursor(raw: &Value) -> Option<Value> {
                 .filter(|cursor| !cursor.is_empty())
                 .map(|cursor| json!({ *argument: cursor }))
         })
+        .or_else(|| {
+            raw["next_offset"]
+                .as_u64()
+                .map(|offset| json!({"offset": offset}))
+        })
 }
 
 pub(crate) fn paged(value: &mut Value, window: Window, narrow: &str, upstream: Option<&Value>) {
@@ -212,7 +210,11 @@ pub(crate) fn paged(value: &mut Value, window: Window, narrow: &str, upstream: O
     };
     let keys: Vec<String> = fields
         .iter()
-        .filter(|(_, child)| child.as_array().is_some_and(|items| items.len() > 1))
+        .filter(|(_, child)| {
+            child
+                .as_array()
+                .is_some_and(|items| !items.is_empty() || upstream.is_some())
+        })
         .map(|(key, _)| key.clone())
         .collect();
     let mut pages = Map::new();
@@ -227,7 +229,11 @@ pub(crate) fn paged(value: &mut Value, window: Window, narrow: &str, upstream: O
             info["truncated"] = json!(true);
             info["total"] = json!(format!("more than {fetched}"));
             if info.get("next").is_none() {
-                info["next"] = json!({"arguments": cursor, "offset": 0});
+                info["next"] = if cursor.get("offset").is_some() {
+                    cursor.clone()
+                } else {
+                    json!({"arguments": cursor, "offset": 0})
+                };
             }
         }
         fields.insert(key.clone(), Value::Array(kept));
@@ -318,14 +324,44 @@ fn largest<'a>(value: &'a mut Value, settled: &[String]) -> Option<Largest<'a>> 
     Some(Largest::Array(target, path))
 }
 
-pub(crate) fn fit(value: &mut Value, budget: usize) {
+pub(crate) fn fit_reads(value: &mut Value) {
+    if size_bytes(value) <= bytes_for(MAX_TOKENS) {
+        return;
+    }
+    let Some(results) = value["results"].as_array_mut() else {
+        return;
+    };
+    let mut preserved_bytes = 0;
+    let mut bounded = Vec::new();
+    for entry in results {
+        let name = entry["operation"].as_str().unwrap_or_default();
+        if entry.get("result").is_none() || whole_operation(name) {
+            preserved_bytes += size_bytes(entry);
+        } else {
+            let operation = crate::mcp_registry::internal_name(name);
+            let offset_pages = !matches!(operation.as_str(), "messages.search" | "messages.thread");
+            bounded.push((&mut entry["result"], offset_pages));
+        }
+    }
+    let available = bytes_for(MAX_TOKENS).saturating_sub(preserved_bytes + 200);
+    let budget = available * 10 / 35 / bounded.len().max(1);
+    for (result, offset_pages) in bounded {
+        fit(result, budget, offset_pages);
+    }
+}
+
+fn size_bytes(value: &Value) -> usize {
+    serde_json::to_vec(value).map_or(0, |bytes| bytes.len())
+}
+
+pub(crate) fn fit(value: &mut Value, budget: usize, offset_pages: bool) {
     let limit = bytes_for(budget);
     let mut dropped: Map<String, Value> = Map::new();
     let mut shortened: Vec<Value> = Vec::new();
     let mut settled: Vec<String> = Vec::new();
     let mut unpaged = false;
     for _ in 0..256 {
-        let size = serde_json::to_vec(value).map_or(0, |b| b.len());
+        let size = size_bytes(value);
         let reserve = 400;
         if size + reserve <= limit {
             break;
@@ -344,7 +380,7 @@ pub(crate) fn fit(value: &mut Value, budget: usize) {
                 let key = label(&path);
                 let before = dropped.get(&key).and_then(Value::as_u64).unwrap_or(0);
                 dropped.insert(key, json!(before + count as u64));
-                if !adjust_page(value, &path, count) {
+                if !adjust_page(value, &path, count, offset_pages) {
                     unpaged = true;
                 }
             }
@@ -389,7 +425,17 @@ pub(crate) fn fit(value: &mut Value, budget: usize) {
     }
 }
 
-fn adjust_page(value: &mut Value, path: &str, count: usize) -> bool {
+fn adjust_page(value: &mut Value, path: &str, count: usize, offset_pages: bool) -> bool {
+    let path = if value.get("complete").is_some()
+        && path
+            .strip_prefix("/results/")
+            .is_some_and(|source| !source.contains('/'))
+    {
+        value["complete"] = json!(false);
+        "/results"
+    } else {
+        path
+    };
     let Some((parent, key)) = path.rsplit_once('/') else {
         return false;
     };
@@ -419,9 +465,10 @@ fn adjust_page(value: &mut Value, path: &str, count: usize) -> bool {
         .saturating_sub(count as u64);
     info.insert("returned".into(), json!(returned));
     info.insert("truncated".into(), json!(true));
-    let resumable = info
-        .get("next")
-        .is_none_or(|next| next.get("offset").and_then(Value::as_u64).is_some());
+    let resumable = info.get("next").map_or(offset_pages, |next| {
+        next.as_object()
+            .is_some_and(|next| next.len() == 1 && next.get("offset").is_some_and(Value::is_u64))
+    });
     if resumable {
         let start = info.get("offset").and_then(Value::as_u64).unwrap_or(0);
         info.insert("next".into(), json!({"offset": start + returned}));
@@ -440,4 +487,40 @@ fn adjust_page(value: &mut Value, path: &str, count: usize) -> bool {
         );
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Window, adjust_page, paged, upstream_cursor};
+    use serde_json::json;
+
+    #[test]
+    fn cursor_pages_do_not_invent_offsets_when_trimmed() {
+        let mut value = json!({"messages": [{}], "page": {"returned": 2}});
+        assert!(adjust_page(&mut value, "/messages", 1, false));
+        assert_eq!(value["page"]["returned"], 1);
+        assert_eq!(value["page"]["truncated"], true);
+        assert_eq!(value["page"]["left_out"], 1);
+        assert!(value["page"].get("next").is_none());
+    }
+
+    #[test]
+    fn short_pages_keep_their_continuation_and_strip_heavy_fields() {
+        let cursor = upstream_cursor(&json!({"next_offset": 51}));
+        assert_eq!(cursor, Some(json!({"offset": 51})));
+        for items in [json!([]), json!([{"title": "Note", "blocks": ["heavy"]}])] {
+            let mut result = json!({"records": items});
+            paged(
+                &mut result,
+                Window {
+                    offset: 0,
+                    limit: 1,
+                },
+                "",
+                cursor.as_ref(),
+            );
+            assert_eq!(result["page"]["next"], json!({"offset": 51}));
+            assert!(result["records"][0].get("blocks").is_none());
+        }
+    }
 }

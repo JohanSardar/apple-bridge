@@ -250,24 +250,56 @@ impl Reader {
                 items.push(Observation::new("chat", row.text("guid"), data));
             }
         }
-        if self.has("attachment", &["guid"]) {
-            let message = if self.has("message_attachment_join", &["message_id", "attachment_id"]) {
-                "(SELECT m.guid FROM message_attachment_join j JOIN message m ON m.ROWID=j.message_id WHERE j.attachment_id=a.ROWID ORDER BY m.ROWID LIMIT 1)"
-            } else {
-                "NULL"
-            };
-            for row in self.query(&format!("SELECT a.ROWID AS row_position,a.*,{message} AS message_guid FROM attachment a ORDER BY a.ROWID DESC"),&[])? {
-                let blob = self.attachment_blob(&row);
-                let mut data=json!({"filename":if row.text("filename").is_empty(){self.cwd_name.clone()}else{std::path::Path::new(row.text("filename")).file_name().map_or_else(||"/".into(),|s|s.to_string_lossy().into_owned())},"mime_type":self.mime(&row),"uti":row.text("uti"),"size":row.int("total_bytes"),"blob":blob,"is_sticker":row.flag("is_sticker"),"hidden":row.flag("hide_attachment"),"genmoji":!row.text("emoji_image_content_identifier").is_empty()});
-                if !row.text("message_guid").is_empty(){data["message_id"]=reference("message",row.text("message_guid"));}
-                if !row.text("emoji_image_short_description").is_empty(){data["description"]=json!(row.text("emoji_image_short_description"));}
-                if let Some(bytes)=row.blobs.get("sticker_user_info").filter(|_|self.has("message",&["associated_message_guid"]))
-                    && let Some(parent)=self.query("SELECT associated_message_guid FROM message WHERE guid=?",&[row.text("message_guid").into()])?.first()
-                        && let Some(mut sticker)=rich::sticker(bytes,parent.text("associated_message_guid")) {if let Some(s)=sticker["target_message_id"].as_str().map(ToString::to_string){sticker["target_message_id"]=reference("message",&s);}data["sticker"]=sticker;}
-                items.push(Observation::new("attachment",row.text("guid"),data));
-            }
-        }
         Ok(items)
+    }
+    pub(super) fn attachment_rows(&self, filter: &str, bindings: &[String]) -> Result<Vec<Row>> {
+        let message = if self.has("message_attachment_join", &["message_id", "attachment_id"]) {
+            "(SELECT m.guid FROM message_attachment_join j JOIN message m ON m.ROWID=j.message_id WHERE j.attachment_id=a.ROWID ORDER BY m.ROWID LIMIT 1)"
+        } else {
+            "NULL"
+        };
+        self.query(
+            &format!("SELECT a.ROWID AS row_position,a.*,{message} AS message_guid FROM attachment a {filter} ORDER BY a.ROWID DESC"),
+            bindings,
+        )
+    }
+    pub(super) fn attachment_observation(&self, row: &Row) -> Result<Observation> {
+        let filename = row.text("filename");
+        let name = if filename.is_empty() {
+            String::new()
+        } else {
+            std::path::Path::new(filename)
+                .file_name()
+                .map_or_else(|| "/".into(), |name| name.to_string_lossy().into_owned())
+        };
+        let mut data = json!({"filename":name,"mime_type":self.mime(row),"uti":row.text("uti"),"size":row.int("total_bytes"),"blob":self.attachment_blob(row),"is_sticker":row.flag("is_sticker"),"hidden":row.flag("hide_attachment"),"genmoji":!row.text("emoji_image_content_identifier").is_empty()});
+        if !row.text("message_guid").is_empty() {
+            data["message_id"] = reference("message", row.text("message_guid"));
+        }
+        if !row.text("emoji_image_short_description").is_empty() {
+            data["description"] = json!(row.text("emoji_image_short_description"));
+        }
+        if let Some(bytes) = row
+            .blobs
+            .get("sticker_user_info")
+            .filter(|_| self.has("message", &["associated_message_guid"]))
+            && let Some(parent) = self
+                .query(
+                    "SELECT associated_message_guid FROM message WHERE guid=?",
+                    &[row.text("message_guid").into()],
+                )?
+                .first()
+            && let Some(mut sticker) = rich::sticker(bytes, parent.text("associated_message_guid"))
+        {
+            if let Some(s) = sticker["target_message_id"]
+                .as_str()
+                .map(ToString::to_string)
+            {
+                sticker["target_message_id"] = reference("message", &s);
+            }
+            data["sticker"] = sticker;
+        }
+        Ok(Observation::new("attachment", row.text("guid"), data))
     }
     fn attachment_blob(&self, row: &Row) -> Value {
         let filename = row.text("filename");
@@ -317,6 +349,12 @@ fn body_parts(row: &Row, data: &mut Value) -> Vec<Value> {
     let mut parts = Vec::new();
     if let Some(bytes) = row.blobs.get("attributedBody") {
         let body = typedstream::decode(bytes);
+        if body.decode_status == "undecoded"
+            && let Some(text) = row.values.get("text")
+        {
+            data["text"] = json!(text);
+            parts.push(json!({"index":0,"kind":"text","text":text}));
+        }
         data["decode_status"] = json!(body.decode_status);
         optional(data, "raw_body_digest", body.raw_body_digest);
         optional(data, "text", body.text);

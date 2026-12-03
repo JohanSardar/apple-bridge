@@ -3,6 +3,7 @@ use crate::{
     oauth::{expiry, live, read, token, write},
 };
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Session {
     pub device_id: String,
@@ -66,11 +67,12 @@ impl Authority {
         Ok((raw, s))
     }
     pub fn authenticate_device(&self, raw: &str) -> Result<(Principal, Session), Error> {
+        let hash = fingerprint(raw.as_bytes());
         self.update(|d| {
             let mut sessions: Vec<Session> = read(d, "devices")?;
             let s = sessions
                 .iter_mut()
-                .find(|s| s.token_hash == fingerprint(raw.as_bytes()) && valid(s))
+                .find(|s| bool::from(s.token_hash.as_bytes().ct_eq(hash.as_bytes())) && valid(s))
                 .ok_or(Error::Unauthorized)?;
             let mut p = d
                 .principals
@@ -136,11 +138,17 @@ impl Authority {
         Ok(raw)
     }
     pub fn check_web_enroll(&self, raw: &str) -> Result<(), Error> {
+        let hash = fingerprint(raw.as_bytes());
         if self
             .load()?
             .extra
             .get("web_enroll")
-            .and_then(|v| v.get(fingerprint(raw.as_bytes())))
+            .and_then(serde_json::Value::as_object)
+            .and_then(|tokens| {
+                tokens.iter().find_map(|(key, value)| {
+                    bool::from(key.as_bytes().ct_eq(hash.as_bytes())).then_some(value)
+                })
+            })
             .and_then(serde_json::Value::as_str)
             .is_some_and(live)
         {

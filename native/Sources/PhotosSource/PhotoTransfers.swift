@@ -88,7 +88,7 @@ actor PhotoTransfers {
         if !display && args["resource_key"] != .null {
             guard try string(args, "resource_key", maximum: 64) == resourceKey(resources[index], asset: photo) else { throw SourceFault(.conflict, "resource_changed") }
         }
-        let network = try boolean(args, "network_access", default: false)
+        let network = try boolean(args, "network_access", default: true)
         let maximum = try integer(args, "max_bytes", default: 8 << 30, maximum: 64 << 30, minimum: 1)
         try Task.checkCancellation()
         if !initialized {
@@ -301,7 +301,7 @@ final class PhotoDownload: @unchecked Sendable {
         guard offset <= size else { throw SourceFault(.invalid, "offset_past_end") }
         guard let reader = file else { throw SourceFault(.unavailable, "temporary_storage") }
         try reader.seek(toOffset: UInt64(offset))
-        let bytes = try reader.read(upToCount: min(length, 64 << 10, size - offset)) ?? Data()
+        let bytes = try reader.read(upToCount: min(length, 512 << 10, size - offset)) ?? Data()
         return .object(["transfer_id": .string(id), "state": .string("ready"), "digest": .string(digest), "size": .number(Double(size)), "offset": .number(Double(offset)), "bytes": .string(bytes.base64EncodedString()), "eof": .bool(offset + bytes.count == size)])
     }
 

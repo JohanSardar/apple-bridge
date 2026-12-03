@@ -669,14 +669,14 @@ async fn generic_reads_require_read_grants_even_with_write_access() {
             .code,
         Code::Unauthorized,
     );
-    assert_eq!(
-        service
-            .store
-            .blob(&reader.visibility(), id, digest.as_str())
-            .await
-            .expect("read blob"),
-        blob,
-    );
+    let mut file = service
+        .store
+        .blob(&reader.visibility(), id, digest.as_str())
+        .await
+        .expect("open blob");
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).expect("read blob");
+    assert_eq!(bytes, blob);
     for (principal, visible) in [(&mixed, false), (&reader, true)] {
         let batch = service
             .store

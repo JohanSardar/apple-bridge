@@ -110,6 +110,12 @@ fn build(
             required.retain(|field| field != name);
         }
     }
+    if let Some(field) = crate::required_id(&descriptor.name)
+        && properties.get(field).is_some()
+        && !required.iter().any(|value| value == field)
+    {
+        required.push(json!(field));
+    }
     let own = entry["p"].as_object().cloned().unwrap_or_default();
     if let Some(fields) = properties.as_object_mut() {
         for (name, schema) in fields.iter_mut() {

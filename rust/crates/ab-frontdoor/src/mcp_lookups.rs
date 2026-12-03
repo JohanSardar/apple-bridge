@@ -13,7 +13,7 @@ pub(crate) const SHARED_KINDS: &[&str] = &[
 ];
 
 impl Call<'_> {
-    pub(crate) fn free_slots(&self, arguments: &Map<String, Value>) -> Step<Value> {
+    pub(crate) async fn free_slots(&self, arguments: &Map<String, Value>) -> Step<Value> {
         let zone_name = mac_zone();
         let start =
             text(arguments, "start").map_or(Ok(Timestamp::now()), |raw| instant("start", raw))?;
@@ -40,6 +40,7 @@ impl Call<'_> {
             limit: count(arguments, "limit", 10),
             calendar: text(arguments, "calendar").map(str::to_owned),
         };
+        self.require_ready("calendar").await?;
         let slots = self
             .frontdoor
             .service

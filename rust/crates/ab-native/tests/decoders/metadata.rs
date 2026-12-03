@@ -20,6 +20,47 @@ fn keyed_archive_truncations_and_invalid_graphs() {
 }
 
 #[test]
+fn binary_edit_history_preserves_large_data_and_plist_dates() {
+    let mut bytes = Vec::new();
+    let data = vec![b'x'; 110_000];
+    ::plist::Value::Data(data.clone())
+        .to_writer_binary(&mut bytes)
+        .unwrap();
+    assert_eq!(plist::decode(&bytes).unwrap(), plist::Value::Data(data));
+
+    let edit = ::plist::Value::Dictionary(
+        [
+            (
+                "d".to_owned(),
+                ::plist::Value::Date(
+                    ::plist::Date::from_xml_format("2001-01-01T00:01:00Z").unwrap(),
+                ),
+            ),
+            (
+                "t".to_owned(),
+                ::plist::Value::Data(
+                    include_bytes!("../../../../../lab/fixtures/messages/synthetic.typedstream")
+                        .to_vec(),
+                ),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let history = ::plist::Value::Dictionary(
+        [("0".to_owned(), ::plist::Value::Array(vec![edit]))]
+            .into_iter()
+            .collect(),
+    );
+    let summary = ::plist::Value::Dictionary([("ec".to_owned(), history)].into_iter().collect());
+    bytes.clear();
+    summary.to_writer_binary(&mut bytes).unwrap();
+    let decoded = ab_native::summary::decode(&bytes);
+    assert_eq!(decoded.decode_status, "decoded");
+    assert_eq!(decoded.edit_history[0].timestamp, Some(60.0));
+}
+
+#[test]
 fn reaction_mappings_and_targets() {
     let kinds = [
         "love",

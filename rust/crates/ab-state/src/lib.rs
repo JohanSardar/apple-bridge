@@ -9,6 +9,7 @@ mod health;
 mod ledger;
 pub use gateway::{CommitResult, FrozenSnapshot, restore};
 pub use ledger::{BlobReference, Command, CommandError, CommandEvent, CommandPart, CommandRecord};
+mod mail;
 mod models;
 mod notes;
 mod page;
@@ -23,12 +24,17 @@ use ab_wire::{
     gojson::{self, EscapeMode},
     messages::{Batch, FeedFrame},
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
 use std::io::Read;
-use std::{collections::HashMap, marker::PhantomData, path::Path};
+use std::{
+    collections::HashMap,
+    marker::PhantomData,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 pub type Visibility = HashMap<String, bool>;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -117,7 +123,7 @@ pub struct State<Role> {
     pending: Option<(u64, u64)>,
     generation: u64,
     role: PhantomData<Role>,
-    replica_status: Option<serde_json::Value>,
+    replica_status: Option<Arc<serde_json::Value>>,
 }
 #[derive(Debug)]
 pub struct SnapshotInstall {
@@ -267,12 +273,12 @@ fn stored_record(bytes: &[u8]) -> Result<Option<Record>> {
 fn stored_change(bytes: &[u8]) -> Result<Option<Change>> {
     stored_row(bytes, |row| &row["record"])
 }
-fn decoded_rows(
+fn decoded_rows<T>(
     db: &Connection,
     sql: &str,
     args: &[&dyn rusqlite::ToSql],
-    decode: fn(&[u8]) -> Result<Option<Record>>,
-) -> Result<Vec<Record>> {
+    decode: fn(&[u8]) -> Result<Option<T>>,
+) -> Result<Vec<T>> {
     let mut stmt = db.prepare_cached(sql)?;
     let mut rows = stmt.query(args)?;
     let mut out = Vec::new();
@@ -345,6 +351,7 @@ impl State<Replica> {
             .open(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         let mut db = Connection::open(path)?;
+        mail::register(&db)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
@@ -620,8 +627,38 @@ impl State<Replica> {
         Ok(c)
     }
 }
-impl<Role> State<Role> {
+#[derive(Debug)]
+pub struct RecordReader {
+    path: PathBuf,
+    replica_status: Option<Arc<serde_json::Value>>,
+}
+
+impl RecordReader {
     pub fn read(&self, visibility: &Visibility, query: &ReadQuery) -> Result<ReadResult> {
+        let db = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        State::<Replica>::read_records(&db, self.replica_status.as_deref(), visibility, query)
+    }
+}
+
+impl<Role> State<Role> {
+    pub fn search_reader(&self) -> Result<RecordReader> {
+        Ok(RecordReader {
+            path: PathBuf::from(self.db.path().ok_or(ErrorCode::Unavailable)?),
+            replica_status: self.replica_status.clone(),
+        })
+    }
+
+    pub fn read(&self, visibility: &Visibility, query: &ReadQuery) -> Result<ReadResult> {
+        Self::read_records(&self.db, self.replica_status.as_deref(), visibility, query)
+    }
+
+    fn read_records(
+        db: &Connection,
+        replica_status: Option<&serde_json::Value>,
+        visibility: &Visibility,
+        query: &ReadQuery,
+    ) -> Result<ReadResult> {
         if query.limit > 10000
             || (!query.collection.is_empty()
                 && !Collection::ALL
@@ -630,7 +667,7 @@ impl<Role> State<Role> {
         {
             return Err(ErrorCode::Invalid.into());
         }
-        let tx = self.db.unchecked_transaction()?;
+        let tx = db.unchecked_transaction()?;
         let mut out = ReadResult {
             records: Vec::new(),
             cursor: head(&tx)?,
@@ -644,28 +681,29 @@ impl<Role> State<Role> {
             .map(|(s, _)| s)
             .collect();
         let sources = serde_json::to_string(&sources)?;
-        let mut sql="SELECT payload FROM records WHERE (?1='' OR collection=?1) AND (?2='' OR id=?2) AND (deleted=0 OR ?3) AND (collection,id)>(?4,?5) AND source IN (SELECT value FROM json_each(?6))".to_owned();
+        let mut sql = "SELECT payload FROM records WHERE (deleted=0 OR ?) AND (collection,id)>(?,?) AND source IN (SELECT value FROM json_each(?))".to_owned();
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&query.include_deleted, &ac, &ai, &sources];
+        if !query.collection.is_empty() {
+            sql.push_str(" AND collection=?");
+            args.push(&query.collection);
+        }
+        if !query.id.is_empty() {
+            sql.push_str(" AND id=?");
+            args.push(&query.id);
+        }
         let terms = query
             .text
             .split_whitespace()
             .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
             .collect::<Vec<_>>()
             .join(" AND ");
-        if !query.text.is_empty() {
-            sql.push_str(" AND (collection,id) IN (SELECT collection,id FROM records_fts WHERE records_fts MATCH ?7)");
+        if !terms.is_empty() {
+            sql.push_str(" AND (collection,id) IN (SELECT collection,id FROM records_fts WHERE records_fts MATCH ?)");
+            args.push(&terms);
         }
         sql.push_str(" ORDER BY collection,id");
         let mut stmt = tx.prepare_cached(&sql)?;
-        let base: [&dyn rusqlite::ToSql; 7] = [
-            &query.collection,
-            &query.id,
-            &query.include_deleted,
-            &ac,
-            &ai,
-            &sources,
-            &terms,
-        ];
-        let mut rows = stmt.query(&base[..if query.text.is_empty() { 6 } else { 7 }])?;
+        let mut rows = stmt.query(args.as_slice())?;
         let limit = if query.limit == 0 { 1000 } else { query.limit };
         while let Some(row) = rows.next()? {
             let raw: Vec<u8> = row.get(0)?;
@@ -685,7 +723,7 @@ impl<Role> State<Role> {
                 break;
             }
             let mut record = project(record, visibility)?;
-            if let Some(status) = &self.replica_status {
+            if let Some(status) = replica_status {
                 attachments::project_record(&mut record, &status["blobs"]["entries"])?;
             }
             out.records.push(record);
@@ -716,6 +754,28 @@ impl<Role> State<Role> {
             return Err(ErrorCode::NotFound.into());
         }
         Ok(out)
+    }
+
+    pub fn records_referencing_blob(
+        &self,
+        visibility: &Visibility,
+        digest: &str,
+    ) -> Result<Vec<Record>> {
+        known_records(
+            &self.db,
+            "SELECT r.payload FROM blob_refs b INDEXED BY blob_refs_digest
+             CROSS JOIN records r ON r.id=substr(b.owner, 8)
+             WHERE b.digest=? AND b.owner GLOB 'record:*' AND r.deleted=0
+             ORDER BY r.collection,r.id",
+            &[&digest],
+        )?
+        .into_iter()
+        .filter_map(|record| match allows(visibility, &record) {
+            Ok(true) => Some(project(record, visibility)),
+            Ok(false) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect()
     }
     pub fn changes(&self, visibility: Visibility, cursor: Cursor) -> Result<Changes> {
         self.check_cursor(&cursor)?;

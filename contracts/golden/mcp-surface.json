@@ -516,6 +516,7 @@
               "location.get",
               "location.reverse_geocode",
               "mail.get_body",
+              "mail.list",
               "mail.search",
               "maps.get_directions",
               "maps.get_eta",
@@ -1318,8 +1319,8 @@
             "type": "boolean"
           },
           "limit": {
-            "description": "Default 20.",
-            "maximum": 30,
+            "description": "Default 8.",
+            "maximum": 20,
             "minimum": 1,
             "type": "integer"
           },
@@ -1342,7 +1343,7 @@
             "type": "object"
           },
           "places": {
-            "description": "Instead list places photos were taken, with dates, counts and an asset_id each.",
+            "description": "List places with dates, counts, asset_id and any available lat/lon.",
             "type": "boolean"
           },
           "radius_m": {

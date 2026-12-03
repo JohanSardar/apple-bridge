@@ -4,14 +4,12 @@ import ApplicationServices
 import SourceSupport
 
 public enum MessagesUIInput: Sendable, Equatable {
-    case click(CGPoint), controlClick(CGPoint, dismissFirst: Bool), keys([Int], command: Bool), replaceText(String), clearText
+    case click(CGPoint), controlClick(CGPoint, dismissFirst: Bool), keys([Int], command: Bool)
     var script: String {
         switch self {
         case .click(let point): MessagesUIScript.click(point)
         case .controlClick(let point, let dismiss): MessagesUIScript.controlClick(point, dismissFirst: dismiss)
         case .keys(let codes, let command): MessagesUIScript.keys(codes, command: command)
-        case .replaceText(let text): MessagesUIScript.replaceText(text)
-        case .clearText: MessagesUIScript.clearText()
         }
     }
 }
@@ -42,21 +40,12 @@ public struct LiveMessagesUIDriver: MessagesUIDriver {
     public func input(_ input: MessagesUIInput) -> Int {
         guard AXIsProcessTrusted(), let pid = messagesProcess(), frontmostProcess() == pid,
               let source = CGEventSource(stateID: .privateState) else { return -1 }
-        func key(_ code: Int, command: Bool = false, text: String? = nil) -> Bool {
+        func key(_ code: Int, command: Bool = false) -> Bool {
             guard frontmostProcess() == pid, let key = CGKeyCode(exactly: code),
                   let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
                   let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else { return false }
             down.flags = command ? .maskCommand : []
             up.flags = command ? .maskCommand : []
-            if let text {
-                let units = Array(text.utf16)
-                units.withUnsafeBufferPointer { buffer in
-                    if let address = buffer.baseAddress {
-                        down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: address)
-                        up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: address)
-                    }
-                }
-            }
             down.postToPid(pid)
             up.postToPid(pid)
             Thread.sleep(forTimeInterval: 0.03)
@@ -78,8 +67,6 @@ public struct LiveMessagesUIDriver: MessagesUIDriver {
         case .click(let point): passed = click(point, control: false)
         case .controlClick(let point, let dismiss): passed = (!dismiss || key(MessagesUISession.escape)) && click(point, control: true)
         case .keys(let codes, let command): passed = codes.allSatisfy { key($0, command: command) }
-        case .replaceText(let text): passed = key(0, command: true) && text.allSatisfy { key(0, text: String($0)) }
-        case .clearText: passed = key(0, command: true) && key(51)
         }
         return passed ? 0 : -1
     }
@@ -91,8 +78,6 @@ public enum MessagesUIScript {
     public static func click(_ at: CGPoint) -> String { process(["set frontmost to true", "key up control", "click at " + point(at)]) }
     public static func controlClick(_ at: CGPoint, dismissFirst: Bool) -> String { process(["set frontmost to true"] + (dismissFirst ? ["key code 53"] : []) + ["key down control", "try", "click at " + point(at), "on error", "key up control", "error number -1", "end try", "key up control"]) }
     public static func keys(_ codes: [Int], command: Bool = false) -> String { process(["key up control"] + codes.map { "key code " + String($0) + (command ? " using {command down}" : "") }) }
-    public static func replaceText(_ text: String) -> String { process(["key up control", "key code 0 using {command down}", "delay 0.1", "repeat with characterValue in characters of " + MessagesAppleScript.literal(text), "keystroke (characterValue as text)", "delay 0.015", "end repeat"]) }
-    public static func clearText() -> String { process(["key up control", "key code 0 using {command down}", "key code 51"]) }
 }
 
 @UIActor
@@ -144,10 +129,26 @@ public struct MessagesUISession {
     }
     public func enter(_ text: String, into element: AXUIElement) throws {
         try focus(element, failure: MessagesUIFailure.composerUnavailable)
-        try input(.replaceText(text))
+        let valueAttribute = kAXValueAttribute as CFString
+        var settable = DarwinBoolean(false)
+        if AXUIElementIsAttributeSettable(element, valueAttribute, &settable) == .success, settable.boolValue {
+            try fence()
+            guard focused(element), AXUIElementSetAttributeValue(element, valueAttribute, text as CFString) == .success else { throw SourceFailure.conflict }
+            return
+        }
+
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, valueAttribute, &value) == .success,
+              let current = value as? String else { throw SourceFailure.conflict }
+        var range = CFRange(location: 0, length: current.utf16.count)
+        try fence()
+        guard focused(element), let selection = AXValueCreate(.cfRange, &range),
+              AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, selection) == .success else { throw SourceFailure.conflict }
+        try fence()
+        guard focused(element),
+              AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFString) == .success else { throw SourceFailure.conflict }
     }
     public func erase(_ element: AXUIElement) throws {
-        try focus(element, failure: MessagesUIFailure.composerUnavailable)
-        try input(.clearText)
+        try enter("", into: element)
     }
 }

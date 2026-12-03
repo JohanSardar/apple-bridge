@@ -216,13 +216,7 @@ impl Hub {
     }
 
     pub(super) fn owned_query(&self, frame: &IpcFrame) -> Result<(), Error> {
-        let args = frame
-            .args
-            .as_deref()
-            .map_or(Ok(Value::Null), |args| serde_json::from_str(args.get()))?;
-        let request = json!({"id": frame.id, "op": frame.op, "args": args});
-        let reply = super::files::query(self, &request);
-        self.reply_query(&reply)
+        self.reply_query(frame, |request| super::files::query(self, request))
     }
 
     fn refuse(&self, command_id: &str, code: &str) -> Result<(), Error> {

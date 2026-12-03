@@ -24,24 +24,32 @@ struct Paired {
     device: Value,
 }
 
-fn pair(authority: &Authority) -> Result<Paired, Box<dyn std::error::Error>> {
-    let code = open_code(&authority.pair_iphone_code(ADDRESS, true, Duration::from_secs(60))?)?;
+fn pair_request(
+    code: &Value,
+    signing: &SigningKey,
+    encryption: &[u8; 32],
+) -> Result<iphone::PairRequest, Box<dyn std::error::Error>> {
     let id = code["id"].as_str().ok_or("id")?;
     let secret = STANDARD.decode(code["secret"].as_str().ok_or("secret")?)?;
-    let signing = SigningKey::from_bytes(&[31; 32]);
-    let encryption_private = [17; 32];
-    let encryption = ab_wire::crypto::public_key(encryption_private).to_bytes();
     let public = signing.verifying_key().to_bytes();
-    let message = iphone::pair_message(id, &public, &encryption);
+    let message = iphone::pair_message(id, &public, encryption);
     let mut mac = Hmac::<Sha256>::new_from_slice(&Sha256::digest(&secret))?;
     mac.update(&message);
-    let request: iphone::PairRequest = serde_json::from_value(json!({
+    Ok(serde_json::from_value(json!({
         "id": id,
         "signing_key": STANDARD.encode(public),
         "encryption_key": STANDARD.encode(encryption),
         "proof": STANDARD.encode(mac.finalize().into_bytes()),
         "signature": STANDARD.encode(signing.sign(&message).to_bytes()),
-    }))?;
+    }))?)
+}
+
+fn pair(authority: &Authority) -> Result<Paired, Box<dyn std::error::Error>> {
+    let code = open_code(&authority.pair_iphone_code(ADDRESS, true, Duration::from_secs(60))?)?;
+    let signing = SigningKey::from_bytes(&[31; 32]);
+    let encryption_private = [17; 32];
+    let encryption = ab_wire::crypto::public_key(encryption_private).to_bytes();
+    let request = pair_request(&code, &signing, &encryption)?;
     let device = serde_json::to_value(authority.pair_iphone(&request)?)?;
     Ok(Paired {
         code,
@@ -153,6 +161,46 @@ fn a_phone_that_ignores_the_new_fields_still_pairs_and_receives_commands() -> Ch
             .verify_iphone("/v1/iphone/pending", &request)
             .is_ok()
     );
+    assert!(matches!(
+        authority.verify_iphone("/v1/iphone/pending", &request),
+        Err(ab_trust::Error::Unauthorized)
+    ));
+    Ok(())
+}
+
+#[test]
+fn an_iphone_upload_requires_a_fresh_signature_that_has_not_been_used() -> Check {
+    let home = tempfile::tempdir()?;
+    let authority = Authority::open(home.path())?;
+    let paired = pair(&authority)?;
+    let device = paired.device["id"].as_str().ok_or("id")?;
+    let path = "/v1/iphone/capture";
+    let payload = b"synthetic upload";
+    let digest: [u8; 32] = Sha256::digest(payload).into();
+    let length = u64::try_from(payload.len())?;
+    let header = |at| {
+        let message = iphone::upload_message(path, device, at, length, &digest);
+        let signature = STANDARD.encode(paired.signing.sign(&message).to_bytes());
+        format!(
+            "{device}.{at}.{length}.{}.{signature}",
+            STANDARD.encode(digest)
+        )
+    };
+    for boundary in [i64::MIN, i64::MAX] {
+        assert!(matches!(
+            authority.verify_iphone_upload(path, &header(boundary)),
+            Err(ab_trust::Error::Unauthorized)
+        ));
+    }
+    let fresh = header(ab_trust::decision_now().as_second());
+    assert_eq!(
+        authority.verify_iphone_upload(path, &fresh)?,
+        iphone::UploadAuthorization { length, digest }
+    );
+    assert!(matches!(
+        authority.verify_iphone_upload(path, &fresh),
+        Err(ab_trust::Error::Unauthorized)
+    ));
     Ok(())
 }
 
@@ -206,5 +254,30 @@ fn the_shared_vector_matches_this_implementation() -> Check {
         ),
         bytes("upload_message")?
     );
+    Ok(())
+}
+
+#[test]
+fn failed_pairing_proofs_lock_the_code_across_restarts() -> Check {
+    let home = tempfile::tempdir()?;
+    let authority = Authority::open(home.path())?;
+    let code = open_code(&authority.pair_iphone_code(ADDRESS, true, Duration::from_secs(60))?)?;
+    let signing = SigningKey::from_bytes(&[31; 32]);
+    let encryption = ab_wire::crypto::public_key([17; 32]).to_bytes();
+    let mut request = pair_request(&code, &signing, &encryption)?;
+    let valid_proof = std::mem::replace(&mut request.proof, STANDARD.encode([0; 32]));
+    for _ in 0..5 {
+        assert!(matches!(
+            authority.pair_iphone(&request),
+            Err(ab_trust::Error::Unauthorized)
+        ));
+    }
+    drop(authority);
+    request.proof = valid_proof;
+    let authority = Authority::open(home.path())?;
+    assert!(matches!(
+        authority.pair_iphone(&request),
+        Err(ab_trust::Error::Unauthorized)
+    ));
     Ok(())
 }

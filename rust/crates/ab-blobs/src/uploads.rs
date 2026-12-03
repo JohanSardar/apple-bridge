@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 const LIMIT: i64 = 100 << 20;
@@ -44,6 +44,14 @@ struct Lease {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     expected_digest: String,
 }
+fn remove_if_present(path: &Path) -> Result<(), Error> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl Store {
     pub fn stage_message(&mut self, owner: &str, bytes: &[u8]) -> Result<UploadStatus, Error> {
         if bytes.len() > 100 << 20 || owner.is_empty() {
@@ -200,17 +208,18 @@ impl Store {
         }
         Ok(lease)
     }
+    fn upload_alias(&self, path: &Path) -> Result<PathBuf, Error> {
+        Ok(self
+            .root
+            .join("message-uploads")
+            .join(path.file_name().ok_or(Error::Invalid)?))
+    }
     fn discard_upload(&mut self, lease: &Lease) -> Result<(), Error> {
-        self.release_pin(&lease.pin)?;
         let path = self.upload_path(&lease.owner, &lease.status.upload_id);
-        for extension in ["json", "part"] {
-            match fs::remove_file(path.with_extension(extension)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(())
+        remove_if_present(&self.upload_alias(&path)?)?;
+        remove_if_present(&path.with_extension("part"))?;
+        self.release_pin(&lease.pin)?;
+        remove_if_present(&path.with_extension("json"))
     }
     #[allow(clippy::too_many_lines)]
     pub fn upload(&mut self, owner: &str, request: &UploadRequest) -> Result<UploadStatus, Error> {
@@ -237,11 +246,13 @@ impl Store {
                 Digest::try_from(request.digest.clone())?;
                 let path = self.upload_path(owner, &request.upload_id);
                 fs::create_dir_all(path.parent().ok_or(Error::Invalid)?)?;
+                let part = path.with_extension("part");
+                remove_if_present(&part)?;
                 fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .mode(0o600)
-                    .open(path.with_extension("part"))?
+                    .open(part)?
                     .sync_all()?;
                 let lease = Lease {
                     status: UploadStatus {
@@ -283,16 +294,16 @@ impl Store {
                 if request.digest != lease.expected_digest {
                     return Err(Error::Corrupt);
                 }
+                let path = self.upload_path(owner, &request.upload_id);
+                let part = path.with_extension("part");
                 if lease.status.state == "ready" {
+                    remove_if_present(&part)?;
                     return Ok(lease.status);
                 }
                 if lease.status.offset != lease.status.size {
                     return Err(Error::Invalid);
                 }
-                let mut file = fs::OpenOptions::new().read(true).write(true).open(
-                    self.upload_path(owner, &request.upload_id)
-                        .with_extension("part"),
-                )?;
+                let mut file = fs::OpenOptions::new().read(true).write(true).open(&part)?;
                 file.set_len(u64::try_from(lease.status.offset).map_err(|_| Error::Invalid)?)?;
                 let mut bytes = Vec::new();
                 file.read_to_end(&mut bytes)?;
@@ -308,12 +319,7 @@ impl Store {
                 self.release_pin(&temporary_pin)?;
                 lease.status.digest = digest.as_str().into();
                 lease.status.state = "ready".into();
-                let alias = self
-                    .root
-                    .join("message-uploads")
-                    .join(ab_trust::fingerprint(
-                        format!("{owner}/{}", request.upload_id).as_bytes(),
-                    ));
+                let alias = self.upload_alias(&path)?;
                 fs::create_dir_all(alias.parent().ok_or(Error::Invalid)?)?;
                 match fs::hard_link(self.path(&digest), &alias) {
                     Ok(()) => {}
@@ -321,6 +327,7 @@ impl Store {
                     Err(e) => return Err(e.into()),
                 }
                 self.save_upload(&lease)?;
+                remove_if_present(&part)?;
             }
             "abandon" => self.discard_upload(&lease)?,
             _ => return Err(Error::Invalid),
@@ -367,4 +374,44 @@ fn expiry() -> Result<String, Error> {
         .checked_add(std::time::Duration::from_secs(600))
         .map_err(|_| Error::Invalid)?
         .to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_retried_upload_reclaims_both_staging_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let mut store = Store::open(home.path(), 0)?;
+        let owner = "agent:fixture";
+        let bytes = b"synthetic upload";
+        let mut request = UploadRequest {
+            action: "begin".into(),
+            upload_id: "upload_fixture".into(),
+            size: i64::try_from(bytes.len())?,
+            digest: ab_trust::fingerprint(bytes),
+            ..UploadRequest::default()
+        };
+        let path = store.upload_path(owner, &request.upload_id);
+        let part = path.with_extension("part");
+        fs::create_dir_all(path.parent().ok_or("upload parent")?)?;
+        fs::write(&part, b"interrupted begin")?;
+        assert_eq!(store.upload(owner, &request)?.offset, 0);
+        store.append_upload(owner, &request.upload_id, 0, bytes)?;
+        request.action = "commit".into();
+        assert_eq!(store.upload(owner, &request)?.state, "ready");
+        assert!(!part.exists());
+        let alias = store.upload_alias(&path)?;
+        assert_eq!(fs::read(&alias)?, bytes);
+        drop(store);
+
+        let mut store = Store::open(home.path(), 0)?;
+        assert_eq!(store.upload(owner, &request)?.state, "ready");
+        request.action = "abandon".into();
+        store.upload(owner, &request)?;
+        assert!(!alias.exists());
+        assert!(!path.with_extension("json").exists());
+        Ok(())
+    }
 }

@@ -42,7 +42,10 @@ fn parse(data: &[u8]) -> Result<MessageSummary, DecodeError> {
                 };
                 edits.push(MessageEdit {
                     part_index: part,
-                    timestamp: edit.get("d").and_then(Value::number),
+                    timestamp: edit.get("d").and_then(|value| match value {
+                        Value::Date(seconds) => Some(*seconds),
+                        _ => value.number(),
+                    }),
                     body: typedstream::decode(bytes),
                 });
             }

@@ -10,7 +10,6 @@ const OPERATIONS: [&str; 6] = [
     "notes.move",
     "notes.rename_folder",
 ];
-const FOLDER_PREFIX: &str = "Bridge Test [ab-test";
 const FORBIDDEN_ORIGINAL: [&str; 6] = [
     "data-notes-read-only",
     "<table",
@@ -147,9 +146,8 @@ pub(super) fn prepare(
             return Err(refuse("unsupported"));
         }
         if operation == "notes.rename_folder" {
-            let title = text(&before, "title");
-            if !title.starts_with(FOLDER_PREFIX)
-                || !text(&action["note_args"], "title").starts_with(FOLDER_PREFIX)
+            if text(&before, "title").is_empty()
+                || text(&action["note_args"], "title").is_empty()
                 || !equal(&expected_state["title"], &before["title"])
             {
                 return Err(refuse("conflict"));
@@ -625,35 +623,24 @@ mod tests {
     }
 
     #[test]
-    fn folder_renames_are_limited_to_test_folders_and_the_expected_title() {
-        let rename = json!({"op": "notes.rename_folder", "native_key": "d1", "note_args": {"title": "Bridge Test [ab-test y]"}});
-        let current = json!({"title": "Bridge Test [ab-test x]"});
+    fn folder_renames_require_the_expected_title() {
+        let rename = json!({"op": "notes.rename_folder", "native_key": "d1", "note_args": {"title": "Archive"}});
+        let mut probe = Fake::new();
+        probe.folder["title"] = json!("Personal");
+        let current = json!({"title": "Personal"});
         assert_eq!(
-            prepare(&Fake::new(), &rename, &current).unwrap()["native_fingerprint"],
+            prepare(&probe, &rename, &current).unwrap()["native_fingerprint"],
             "ff1"
         );
-        let stale = json!({"title": "Bridge Test [ab-test z]"});
+        let stale = json!({"title": "Old Name"});
         assert_eq!(
-            prepare(&Fake::new(), &rename, &stale).unwrap_err().code,
+            prepare(&probe, &rename, &stale).unwrap_err().code,
             "conflict"
         );
-        let outside = json!({"op": "notes.rename_folder", "native_key": "d1", "note_args": {"title": "Personal"}});
+        let prepared = prepare(&probe, &rename, &current).unwrap();
+        assert!(validate(&probe, &rename, &prepared).is_ok());
         assert_eq!(
-            prepare(&Fake::new(), &outside, &current).unwrap_err().code,
-            "conflict"
-        );
-        let mut real = Fake::new();
-        real.folder["title"] = json!("Personal");
-        assert_eq!(
-            prepare(&real, &rename, &json!({"title": "Personal"}))
-                .unwrap_err()
-                .code,
-            "conflict"
-        );
-        let prepared = prepare(&Fake::new(), &rename, &current).unwrap();
-        assert!(validate(&Fake::new(), &rename, &prepared).is_ok());
-        assert_eq!(
-            validate(&Fake::new(), &rename, &json!({"native_fingerprint": "old"}))
+            validate(&probe, &rename, &json!({"native_fingerprint": "old"}))
                 .unwrap_err()
                 .code,
             "conflict"

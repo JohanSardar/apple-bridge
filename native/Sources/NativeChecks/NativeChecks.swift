@@ -155,8 +155,36 @@ struct NativeChecks {
         Darwin.close(pushPair[0])
         _ = await pushing.value
         Darwin.close(pushPair[1])
+        let largeKeys = (0..<500).map { String(repeating: "x", count: 459) + String($0) }
+        try await replyFailureClosesSession(hello, request: ask("oversized-reply", keys: largeKeys))
         try await sessionLinkChecks(hello)
         print("native/1 checks passed")
+    }
+}
+
+func replyFailureClosesSession(_ hello: JSON, request: JSON) async throws {
+    var pair: [Int32] = [-1, -1]
+    guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw CheckFailure.failed("reply failure socketpair") }
+    let (clientDescriptor, serverDescriptor) = (pair[0], pair[1])
+    defer { Darwin.close(clientDescriptor); Darwin.close(serverDescriptor) }
+    let client = try NativeWire(descriptor: clientDescriptor)
+    let server = NativeServer(adapter: FakeNative())
+    let serving = Task { try await server.run(descriptor: serverDescriptor) }
+    try client.send(hello)
+    try check(try await client.receiveOffPool()["t"] == .string("Welcome"), "reply failure handshake")
+    try client.send(request)
+    try await withThrowingTaskGroup(of: Void.self) { group in
+        group.addTask {
+            try await Task.sleep(for: .seconds(5))
+            _ = shutdown(clientDescriptor, SHUT_RDWR)
+            throw CheckFailure.failed("reply failure did not end the session")
+        }
+        do {
+            try await serving.value
+            throw CheckFailure.failed("session ended without a reply failure")
+        } catch SourceFailure.invalid {
+            group.cancelAll()
+        }
     }
 }
 

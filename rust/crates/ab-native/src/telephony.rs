@@ -74,7 +74,7 @@ pub fn calls(
         } else if provider.is_empty() || provider == "com.apple.telephony" {
             "cellular"
         } else {
-            return Err(Error::Unsupported);
+            "voip"
         };
         if !n("ZDURATION").is_finite() || n("ZDURATION") < 0.0 {
             return Err(Error::Corrupt);

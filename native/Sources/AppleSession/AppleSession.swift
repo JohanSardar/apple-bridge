@@ -127,8 +127,8 @@ public actor AppleSession {
             if frame["op"].string == "speech.synthesize", let reference = try cacheQueryAudio(&result) { blobs = [reference] }
             guard output.blobs.count <= 16, output.blobs.allSatisfy({ $0.size <= 64 << 20 && !$0.handle.isEmpty }) else { throw SourceFailure.invalid }
             let answer = JSON.object(["t": .string("QueryResult"), "id": .string(id), "result_json": result, "blobs": .array(blobs)])
-            guard try JSONEncoder().encode(result).count <= 1 << 20,
-                  try JSONEncoder().encode(answer).count <= NativeWire.maximumQueryResultFrame else { throw QueryTooLarge() }
+            guard try NativeWire.encode(result).count <= 1 << 20,
+                  try NativeWire.encode(answer).count <= NativeWire.maximumQueryResultFrame else { throw QueryTooLarge() }
             reply = answer
         } catch {
             if error is QueryTooLarge {
@@ -265,7 +265,6 @@ public actor AppleSession {
             return (started.descriptor, {
                 changes.cancel()
                 serving.cancel()
-                shutdown(descriptor, SHUT_RDWR)
                 started.stop()
             })
         })

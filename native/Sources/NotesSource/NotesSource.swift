@@ -19,15 +19,15 @@ public final class NotesSource: Source {
             do { try await NotesFolderUI.rename(id: folder, from: request["old_title"].string, to: request["title"].string) }
             catch { failure = .string((error as? SourceFailure).map { String(describing: $0) } ?? "unavailable") }
         case "notes.create_folder":
-            scriptID = try NotesScript.run("return id of (make new folder with properties {name:" + quote(request["title"].string) + "})")
+            scriptID = try await NotesScript.run("return id of (make new folder with properties {name:" + quote(request["title"].string) + "})")
         case "notes.create":
-            scriptID = try NotesScript.run("return id of (make new note at folder id " + quote(folder) + " with properties {body:" + quote(request["html"].string) + "})")
+            scriptID = try await NotesScript.run("return id of (make new note at folder id " + quote(folder) + " with properties {body:" + quote(request["html"].string) + "})")
         case "notes.move":
-            _ = try NotesScript.run("move note id " + quote(note) + " to folder id " + quote(folder))
+            _ = try await NotesScript.run("move note id " + quote(note) + " to folder id " + quote(folder))
         case "notes.delete":
-            _ = try NotesScript.run(NotesScript.deleteNote(note, folderID: folder, trashFolderID: request["trash_folder_id"].string.isEmpty ? nil : request["trash_folder_id"].string))
+            _ = try await NotesScript.run(NotesScript.deleteNote(note, folderID: folder, trashFolderID: request["trash_folder_id"].string.isEmpty ? nil : request["trash_folder_id"].string))
         default:
-            _ = try NotesScript.run("set body of note id " + quote(note) + " to " + quote(request["html"].string))
+            _ = try await NotesScript.run("set body of note id " + quote(note) + " to " + quote(request["html"].string))
         }
         return .object(["script_id": .string(scriptID), "failure": failure])
     }
