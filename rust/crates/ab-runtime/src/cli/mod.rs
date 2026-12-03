@@ -715,6 +715,6 @@ fn help_command(args: &tree::HelpArgs) -> Outcome {
     if path.len() != args.path.len() {
         return Err(unknown_command(&path, &args.path[path.len()]));
     }
-    print_help(&path);
+    let _ = print_help(&path);
     Ok(())
 }
