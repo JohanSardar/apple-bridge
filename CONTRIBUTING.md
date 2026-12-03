@@ -1,47 +1,65 @@
-# Contributing
+# Contributing to Apple Bridge
 
-Start with [AGENTS.md](AGENTS.md), [principles](PRINCIPLES.md), the [glossary](GLOSSARY.md) and the relevant [architecture decisions](docs/adr/). Discuss substantial behavior changes in an issue before implementing them. Use synthetic examples in public reports.
+Thanks for your interest in contributing! Apple Bridge is a local-first Rust + Swift system designed for speed, reliability, and strict data safety.
 
-## Build from source
+Before opening a substantial PR, start by skimming [PRINCIPLES.md](PRINCIPLES.md), [GLOSSARY.md](GLOSSARY.md), and any relevant [Architecture Decision Records](docs/adr/). For large behavior changes, open an issue first so we can align on the design.
 
-Source builds are a development path, not a public installer. Use Rust with edition 2024 support, Python 3, make, and on macOS the matching Swift 6 toolchain and Apple SDK. Signing and native permissions require separate local setup under packaging/dev. Main does not need Node or pnpm.
+---
+
+## Architecture at a Glance
+
+- **Rust (`rust/crates/`)** owns all domain logic, SQLite state, replication, trust/auth, command lifecycle, and the MCP/REST frontdoor.
+- **Swift (`native/Sources/`)** is strictly the native macOS boundary: Apple frameworks (PhotoKit, EventKit, Contacts, OSAKit, Accessibility), TCC permissions, and native UI panels. Do not add SQLite reads or gateway logic in Swift.
+
+---
+
+## Building from Source
+
+You will need:
+- **Rust** (edition 2024 support)
+- **Python 3** and `make`
+- On macOS: the matching **Swift 6** toolchain and Apple SDK (no Node.js or pnpm required on `main`)
 
 ```sh
-make build
-make lint
-make features
-make rust-ci
+make build        # builds the Rust workspace and (on macOS) the Swift Helper
+make lint         # source lint (zero-comment & Swift boundary rules) + registration checks
+make features     # validates features.yaml
+make rust-ci      # full Rust CI gate: tests, fmt, clippy, cargo-deny, goldens, lab independence
 ```
 
-`make build` builds the Rust workspace and, on macOS, the native Helper. Linux builds do not validate Apple integrations. `make rust-ci` includes tests, formatting, Clippy, cargo-deny, lab independence, native graph and golden checks; install cargo-deny separately. Use `make rust-golden` for descriptor/OpenAPI compatibility. The feature checker writes design/features.html; avoid committing incidental generated changes.
+> **Note on `make lint` and code comments:**
+> Apple Bridge enforces a strict source lint (`ab-lint`) that rejects inline code comments (and currently doc comments) outside required `// SAFETY:` justifications in `ab-sys`, alongside `clippy::pedantic` (`-D warnings`), `unsafe_code = "forbid"`, and `unwrap_used`/`expect_used = "deny"`. Express intent through clear names, types, ADRs, and `GLOSSARY.md` so `make lint` stays green.
+
+---
+
+## Running Tests
 
 ```sh
+# Focused Rust crate tests
+rust/check.sh test -p ab-frontdoor --locked
+
+# Golden contract tests (OpenAPI, catalog, MCP surface & 6,000-token connect budget)
+make rust-golden
+
+# Lab scenarios (synthetic Apple simulation)
 packaging/dev/rust-lab.sh sim lab/scenarios/core/CORE-PERMISSION-STATUS.yaml
-make real SCENARIOS=lab/scenarios/core/CORE-PERMISSION-STATUS.yaml
-make replica
 ```
 
-`make sim` is turned off for now: it prints a message and runs nothing. `packaging/dev/rust-lab.sh sim` still runs the named scenarios. Run only relevant scenarios. Real and replica checks require configured hosts and explicit authorization for native data access. Do not run them against somebody's live home. See [lab interfaces](rust/interfaces/) and [release packaging](packaging/release/README.md).
+- Real-data (`make real`) and replica (`make replica`) runs require an explicitly authorized macOS test host and must never target personal user data.
+- `make features` updates `design/features.html` locally; avoid committing incidental generated changes to that file.
 
-On an existing development host, `~/bin/ab-local` may serialize checks. It is a private host utility, not included or required by this repository. `rust/check.sh` uses it if present; otherwise it invokes Cargo directly. Use a private CARGO_TARGET_DIR for remote builds and remove your scratch checkout afterwards. Never build on a low-memory host running the live gateway.
+---
 
-## iPhone integration
+## iPhone App
 
-The gateway owns pairing, `/v1/iphone/*`, command admission, the ledger, signed record ingestion and command delivery. The separate [iPhone repository](https://github.com/JohanSardar/apple-bridge-iphone) owns device execution, permissions, keys and receipts. Mac builds need neither its checkout nor the iOS SDK.
+The gateway owns pairing, `/v1/iphone/*`, command admission, and signed record ingestion. The companion iOS app lives in [apple-bridge-iphone](https://github.com/JohanSardar/apple-bridge-iphone). Mac builds do not require the iOS repo or iOS SDK.
 
-Only scenarios that compile phone models or drive the phone harness need it:
+---
 
-```sh
-git clone https://github.com/JohanSardar/apple-bridge-iphone.git ../apple-bridge-iphone
-APPLE_BRIDGE_IPHONE_ROOT=/path/to/apple-bridge-iphone packaging/dev/rust-lab.sh sim lab/scenarios/iphone/APP-SHELL-SIM.yaml
-```
+## Pull Request Guidelines
 
-Gateway pairing and delivery checks run here without that checkout. The [feature graph](features.yaml) links app-owned modules to it.
-
-## Branches and pull requests
-
-The full SolidJS web app is preserved on the `web-app` branch. Main serves consent, passkey enrollment and agent approvals; agent management uses `bridge agent`.
-
-Keep PRs focused. Explain the user-visible result and provide exact checks and known limits. Public-interface doc comments and required safety justifications are allowed; other code comments remain prohibited. Security or data-loss code changes require independent review; other changes do not. Report vulnerabilities [privately](SECURITY.md).
-
-Historical committed evidence has owner names and local home prefixes redacted for publication. It is not fresh verification; verdicts and measured values are retained. Bundle identifiers and wire fixtures are preserved for compatibility.
+- Use short-lived branches and **Conventional Commit** titles (`feat:`, `fix:`, `perf:`, `docs:`, `chore:`).
+- Keep PRs focused and describe the user-visible impact along with exact verification commands and known limits.
+- **Never commit personal data**, phone numbers, emails, message text, tokens, or host-specific configuration. Use synthetic examples in tests and reports.
+- Changes affecting security or data loss require an independent review before merging.
+- Report security vulnerabilities privately via [SECURITY.md](SECURITY.md).

@@ -1,11 +1,9 @@
-## Result
-
-Describe the problem and resulting behavior.
+## Summary
+Describe the user-visible change and why it is needed.
 
 ## Verification
+List exact commands run, pass counts, and any known limits:
 
-Commands run, results, and remaining limits:
-
-- [ ] Diff contains no personal data, credentials or private evidence.
-- [ ] Relevant lint, feature and focused checks pass.
-- [ ] Security or data-loss code changes have independent review, or this change does not touch that code.
+- [ ] Diff contains no personal data, credentials, or private evidence
+- [ ] `make lint`, `make features`, and relevant tests pass
+- [ ] Security or data-loss changes have an independent review (or N/A)

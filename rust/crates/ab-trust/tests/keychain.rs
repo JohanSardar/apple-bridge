@@ -17,7 +17,7 @@ fn mode(path: &Path) -> Result<u32, std::io::Error> {
 const GO_SCRIPT: &str = include_str!("../src/go_keychain.py");
 
 fn search_list() -> Result<String, std::io::Error> {
-    let output = Command::new("security")
+    let output = Command::new("/usr/bin/security")
         .args(["list-keychains", "-d", "user"])
         .output()?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -27,7 +27,7 @@ struct Cleanup(std::path::PathBuf);
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        let _ = Command::new("security")
+        let _ = Command::new("/usr/bin/security")
             .arg("delete-keychain")
             .arg(&self.0)
             .output();
@@ -48,7 +48,7 @@ fn go_store(
         "key": key,
         "value": data_encoding::HEXLOWER.encode(value),
     });
-    let mut child = Command::new("python3")
+    let mut child = Command::new("/usr/bin/python3")
         .args(["-c", GO_SCRIPT])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -5,8 +5,8 @@
 # Grok Bot needs its cloud computer on private Tailscale; bridge link grok-bot --json waits for Mac Allow.
 set -eu
 
-VERSION=0.1.15
-SHA256=6da5ece175d456ea3908a737401120dff74e2730ea4b3e82f4c8ee8c6b2c303d
+VERSION=0.1.16
+SHA256=295182562b618a14db7382896d0bd3cddb7c75d88ddb8fb21edd32b53252b179
 URL=https://eilmer.si/applebridge/download/v$VERSION/applebridge-$VERSION.tgz
 
 fail() {

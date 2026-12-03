@@ -4,6 +4,32 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-03
+
+### Added
+
+- First-class `mail.list` over MCP (`unread`, `mailbox`, `from`, `since`, `until`, newest-first, compact cards, pagination, and missing-permission checks) while keeping connect size at 5,375 tokens.
+- Homebrew install support (`brew install JohanSardar/tap/apple-bridge`), demo GIF, native Allow panel screenshot, and rewritten GitHub documentation.
+- `lat`/`lon` coordinates in `photos.places` / `photos_find(places: true)` and a `(sent_at DESC, id)` SQLite index (`msg_by_sent`) for fast global Messages search.
+
+### Changed
+
+- Raised native Photos transfer chunks from 64 KiB to 512 KiB without JSON slash escaping, lowered `photos_find` default limit to 8 (max 20), parallelized `apple_read` batches and `apple_search` collections, and switched blob reads to streaming `(offset, length)` seeks.
+- Incremental `ROWID` Messages attachment tracking and cached per-root `.emlx` indexing for `mail.get_body`.
+- Moved Mail and Notes AppleScript execution off `@MainActor` via OSAKit on a serial background queue, and replaced hardcoded keycode `0` (`Cmd+Q` on AZERTY) and `Thread.sleep` in `MessagesUISession` with bulk Accessibility input.
+
+### Fixed
+
+- Missing macOS permissions now surface explicit errors/warnings (and `complete: false` in `apple_search`) instead of empty lists or a 100% free calendar.
+- Removed hardcoded `"Bridge Test [ab-test "` production guards blocking `notes.rename_folder` across Swift, `ab-commands`, `ab-runtime`, and `ab-session`.
+- Fixed silent data loss past 50 calendar events, `apple_search` pagination on `messages`/`contacts`, `apple_describe` ranking (`"unread emails"` no longer ranks `mail.send` #1), `photos_find({"places": false})`, permanent 20 GiB query/capture blob disk leak, `State::read` index bypass & whitespace FTS5 crash, 172,800 fsyncs/day in `ingress::reconcile`, Call History aborting on CallKit VoIP calls, Mail aborting on `local:///` mailboxes / soft-deleted rows / `windows-1252` / non-UTF-8 subjects, `bplist00` 100 KB `NSData` cap, `typedstream` `0x81` u16 + `message.text` fallback, nanosecond rounding (`1_000_000_000`), Screen Time post-unlock clipping, `Audiovisual.swift` force-unwrap crash, `NativeServer.run` task leak, `ContactsSource.blobs` RAM leak, approval panel & permission guide races, and `bridge link`/`backup`/`up :0`/`down` edge cases.
+- Fixed macOS Keychain test binary mismatch (`/usr/bin/python3` and `/usr/bin/security`) so macOS CI passes cleanly.
+
+### Security
+
+- Hardened the Tailscale proxy against `upgrade: websocket` substring bypasses, added a 64-task cap, 10s header timeout, buffered reads, and LocalAPI re-resolution.
+- Enforced narrowed OAuth scopes in `Authority::authorize()`, persisted iPhone 5-attempt pairing lockout, fixed `verify_iphone_upload` `i64::MIN` overflow + added a 120s replay cache, switched device token comparison to constant-time `ct_eq`, validated loopback OAuth redirects, closed the `bridge backup` `0o644` TOCTOU window, rejected duplicate JSON keys in `ab-wire`, and hardened credential reads with `O_NOFOLLOW | O_NONBLOCK` and absolute `/usr/bin/*` paths.
+
 ## [0.1.15] - 2026-12-02
 
 ### Fixed

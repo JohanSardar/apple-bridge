@@ -1,19 +1,60 @@
-# Connector approvals
+# Connector Approvals & Access Levels
 
-The OAuth authorization page says which app wants what, in product words, and asks the owner to approve on the Mac or paired iPhone. It shows the connector name, callback host and requested data. A small panel on the Mac shows the same request with Allow and Deny. A four-digit matching code appears on both only when the request could be confused with another: when more than one is waiting, or when it came from somewhere other than this Mac or the owner's Tailscale network ([ADR 0032](../adr/0032-approve-on-the-mac-without-a-code.md)). Requests expire after five minutes. The random polling capability is separate from the matching code; neither an HTTP request nor the four-digit code alone can approve a connector.
+Every app or agent that connects to Apple Bridge must be explicitly approved on your Mac (or a paired iPhone) before it can read or change anything.
 
-Allowing a request connects the app at level `full`: from then on its changes and actions run at once, with no further approval, including screenshots, recordings, camera photos, current location, Focus and Photos changes ([ADR 0030](../adr/0030-connected-apps-act-by-default.md)). The passkey page also offers "Read, and ask me before any change" and "Read only". To switch an app later, run `bridge agents update <id> --level approve` or `bridge agents update <id> --level full`.
+---
 
-There is one queue of requests per gateway, shared by every hostname, so a request arriving through the Tailscale route reaches the Mac and iPhone. The gateway opens the Helper's Allow and Deny window when a request starts waiting, and the window closes after a minute with nothing waiting. A paired iPhone receives the encrypted request through its paired connection, displays its code and scopes, and requires Face ID before sending a signed decision. The physical iPhone check belongs to I1.
+## How Approval Works
 
-Agents on this Mac start `bridge mcp`, which `bridge link` sets up ([ADR 0034](../adr/0034-agents-on-this-mac-start-bridge-mcp.md)). The first time an agent starts it, `bridge mcp` asks on the Mac without a browser: the panel names the agent and the app it runs in, such as "Claude Code in Terminal", and Allow gives that agent a key that expires in a year. The key is kept in `local-agents/` in the home, so the next start doesn't ask. `bridge mcp` never allows a request itself. Agents that aren't on the Mac ask the same way through `/connect` on the Tailscale address, and the panel names the device they asked from, such as "Claude Code on my-vps", from Tailscale's own record of the source address. An agent that starts `bridge mcp` over SSH is named by where the SSH connection came from, such as "Claude Code over SSH from my-vps" ([ADR 0035](../adr/0035-agents-off-the-mac-use-a-private-network-and-a-key.md)). Allow gives either one read and change access.
+### Local agents (`bridge mcp`)
+When a local agent (Claude Code, Codex, Cursor, etc.) starts `bridge mcp` for the first time:
+1. Apple Bridge shows a small floating **Allow / Don't Allow** panel on your Mac naming the agent and the app running it (e.g., *"Claude Code in Terminal"*).
+2. The panel **never steals keyboard focus**, so an accidental Enter or Space keystroke while typing cannot approve an agent.
+3. Clicking **Allow** issues a private key saved under `local-agents/` (`0700`/`0600`) in your Apple Bridge data folder. Future sessions connect automatically without asking again.
 
-The owner can also use the CLI on the gateway Mac:
+### Remote agents (Tailscale or SSH)
+- **Tailscale:** Remote agents request access at `/connect/request`. The Mac Allow panel names both the agent and the Tailscale device it came from (e.g., *"Claude Code on my-vps"*).
+- **SSH:** Agents launching `bridge mcp` over SSH appear as *"Claude Code over SSH from `<host>`"*.
+- **Matching codes:** When multiple requests are waiting at once, or when a request arrives from outside your Mac/Tailscale network, a 4-digit matching code appears so you can be sure which request you are approving ([ADR 0032](../adr/0032-approve-on-the-mac-without-a-code.md)).
 
+Requests expire after 5 minutes if unanswered.
+
+---
+
+## Access Levels
+
+| Level | Reads | Writes & Actions |
+| --- | --- | --- |
+| `full` *(default on Allow)* | Allowed | Execute immediately |
+| `approve` | Allowed | Every write waits for your explicit approval |
+| `read` | Allowed | Refused (cannot be upgraded to write; connect a new agent instead) |
+
+Switch an existing agent's level anytime:
+
+```sh
+bridge agents list
+bridge agents update <id> --level approve
+bridge agents update <id> --level full
+bridge agents revoke <id>
 ```
-bridge connectors list --home <gateway-home>
-bridge connectors allow --request <id> --code <four-digit-code> --home <gateway-home>
-bridge connectors deny --request <id> --code <four-digit-code> --home <gateway-home>
+
+---
+
+## Approving from the CLI
+
+You can also inspect and decide pending requests from your terminal (authenticated over an owner-only Unix socket):
+
+```sh
+bridge connectors list
+bridge connectors allow --request <id> --code <four-digit-code>
+bridge connectors deny  --request <id> --code <four-digit-code>
 ```
 
-These commands use a Unix socket in a directory accessible only to the gateway's macOS account. Five failed code attempts refuse further decisions. Request creation is limited to ten requests a minute and one hundred a day per client address, with a global limit and at most 128 outstanding requests. Approval and redirect retrieval are each single use. Denial returns OAuth `access_denied`. A passkey is the fallback: once one is enrolled the page offers “Use a passkey instead”, which signs in and then offers Allow and Deny on the page.
+---
+
+## Safety Guardrails
+
+- Five failed matching-code attempts lock out further attempts on that request.
+- Request creation is rate-limited per client and capped globally.
+- Approval tokens and redirect codes are single-use.
+- If a passkey is enrolled, the browser consent page also offers **"Use a passkey instead"** with explicit choices for **Full access**, **Ask before every change**, or **Read only**.
