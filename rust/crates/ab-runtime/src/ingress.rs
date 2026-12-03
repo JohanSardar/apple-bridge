@@ -98,7 +98,11 @@ fn hosts(home: &Path, statuses: &ab_remote::IngressStatuses) -> BTreeSet<String>
         .into_iter()
         .collect()
 }
-fn publish(home: &Path, statuses: &ab_remote::IngressStatuses) -> Result<(), Error> {
+fn publish(
+    home: &Path,
+    statuses: &ab_remote::IngressStatuses,
+    last_written: &mut Option<ab_remote::state::Status>,
+) {
     let config =
         ab_remote::state::read::<ab_remote::state::Config>(home, "config").unwrap_or_default();
     let selection = ab_remote::state::selection(home);
@@ -148,10 +152,15 @@ fn publish(home: &Path, statuses: &ab_remote::IngressStatuses) -> Result<(), Err
             BTreeMap::new()
         },
     };
-    let written = ab_remote::state::write(home, "status", &document);
-    match written {
-        Err(ab_remote::Error::Io(error)) if error.raw_os_error() == Some(28) => Ok(()),
-        other => other.map_err(Into::into),
+    if last_written.as_ref() == Some(&document) {
+        return;
+    }
+    match ab_remote::state::write(home, "status", &document) {
+        Ok(()) => *last_written = Some(document),
+        Err(error) => {
+            *last_written = None;
+            eprintln!("Failed to publish ingress status: {error}");
+        }
     }
 }
 pub async fn run(app: Arc<App>, mut stop: watch::Receiver<bool>) -> Result<(), Error> {
@@ -254,10 +263,11 @@ async fn reconcile(
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
     let mut failed: Option<String> = None;
     let mut forwarded = (String::new(), String::new());
+    let mut last_written = None;
     loop {
         tokio::select! {
             _ = statuses.changed() => {
-                publish(&home, &statuses.borrow())?;
+                publish(&home, &statuses.borrow(), &mut last_written);
                 let id = config_id(&home);
                 let link = ab_remote::state::selected(&home)
                     .then(|| statuses.borrow().get(ROUTE).and_then(|status| status.progress.as_ref()).filter(|progress| !progress.link.is_empty()).map(|progress| progress.link.clone()))
@@ -285,7 +295,7 @@ async fn reconcile(
                 if !enabled && let Some(cancel) = &cancel {
                     let _ = cancel.send(true);
                 }
-                publish(&home, &statuses.borrow())?;
+                publish(&home, &statuses.borrow(), &mut last_written);
                 if !enabled {
                     failed = None;
                     if task.is_empty() {

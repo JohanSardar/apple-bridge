@@ -114,6 +114,15 @@ fn rust_answers_mail_body_and_the_helper_never_sees_it() -> Fallible<()> {
         assert_eq!(failure["code"], "invalid", "{id}");
     }
 
+    let undecodable = br#"{"t":"Query","id":"bad5","op":"mail.body","args":{"message_id":1e400},"deadline_ms":5000}"#;
+    s.gateway
+        .write_all(&u32::try_from(undecodable.len())?.to_be_bytes())?;
+    s.gateway.write_all(undecodable)?;
+    assert_eq!(
+        receive(&mut s.gateway)?,
+        json!({"t":"QueryError","id":"bad5","code":"invalid"})
+    );
+
     send(&mut s.gateway, &query("other", "files.search", &json!({})))?;
     let forwarded = receive(&mut s.helper)?;
     assert_eq!(forwarded["id"], "other");

@@ -240,3 +240,68 @@ async fn unix_socket_path_still_works() {
         .unwrap();
     assert_eq!(response.status(), 200);
 }
+
+#[tokio::test]
+async fn serve_proxy_requires_a_websocket_handshake_and_preserves_buffered_body() {
+    use ab_remote::{Gateway, Ingress, IngressStatuses, state};
+    use std::time::Duration;
+    use tokio::{net::TcpStream, sync::watch, time::timeout};
+
+    let (port, _) = serve("t", json!({}), false).await;
+    let home = tempfile::tempdir().unwrap();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (statuses, mut status) = watch::channel(IngressStatuses::new());
+    let (stop, stopped) = watch::channel(false);
+    let gateway = Gateway::new(upstream.local_addr().unwrap()).with_status(statuses);
+    let directory = home.path().to_owned();
+    let task = tokio::spawn(async move {
+        Tailscale::tcp(directory, port, "t".into())
+            .run(gateway, stopped)
+            .await
+    });
+    timeout(Duration::from_secs(5), async {
+        status
+            .wait_for(|routes| routes.get(state::ROUTE).is_some_and(|route| route.active))
+            .await
+            .unwrap();
+        let lease: ab_remote::tailscale::Lease = state::read(home.path(), "lease").unwrap();
+        let proxy = reqwest::Url::parse(&lease.target).unwrap();
+        let address = ("127.0.0.1", proxy.port().unwrap());
+        let host = format!("{}:{}", lease.host, lease.port);
+        let trusted =
+            format!("Host: {host}\r\nX-Forwarded-Host: {host}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.101.1.20\r\n");
+        let path = proxy.path();
+        let valid = "Upgrade: WebSocket\r\nConnection: keep-alive, uPgRaDe\r\n";
+        for (method, headers, body, forwarded) in [
+            ("GET", valid, "", format!("host: {host}\r\nupgrade: WebSocket\r\nconnection: upgrade\r\n\r\n")),
+            ("GET", "Upgrade: websocket\r\n", "", format!("host: {host}\r\nconnection: close\r\n\r\n")),
+            ("POST", "Upgrade: websocket\r\nConnection: upgrade\r\nContent-Length: 5\r\n", "hello", format!("content-length: 5\r\nhost: {host}\r\nconnection: close\r\n\r\nhello")),
+        ] {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let request = format!("{method} {path}/route HTTP/1.1\r\n{trusted}{headers}\r\n{body}");
+            client.write_all(request.as_bytes()).await.unwrap();
+            let (mut received, _) = upstream.accept().await.unwrap();
+            let expected = format!("{method} /route HTTP/1.1\r\n{forwarded}");
+            let mut actual = vec![0; expected.len()];
+            received.read_exact(&mut actual).await.unwrap();
+            assert_eq!(actual, expected.as_bytes());
+        }
+        for (target, header) in [
+            (format!("{path}/route\n"), ""),
+            (path.to_owned(), "Broken\rName: invalid\r\n"),
+            (path.to_owned(), "X-Other: bare\nnewline\r\n"),
+        ] {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let request = format!("GET {target} HTTP/1.1\r\n{trusted}{header}\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            tokio::select! {
+                received = client.read_u8() => assert!(received.is_err()),
+                _ = upstream.accept() => panic!("malformed request reached the gateway"),
+            }
+        }
+        stop.send(true).unwrap();
+        task.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}

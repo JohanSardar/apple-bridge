@@ -5,6 +5,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -114,15 +115,26 @@ fn run_bounded(program: &Path, arguments: &[String], timeout: Duration) -> Resul
         .stderr(Stdio::piped())
         .spawn()?;
     let deadline = Instant::now() + timeout;
+    let (send, drained) = mpsc::channel();
+    if let Some(mut stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let mut message = Vec::new();
+            let _ = stderr.by_ref().take(64 * 1024).read_to_end(&mut message);
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+            let _ = send.send(message);
+        });
+    } else {
+        drop(send);
+    }
     loop {
         if let Some(status) = child.try_wait()? {
             if status.success() {
                 return Ok(());
             }
-            let mut message = String::new();
-            if let Some(mut stderr) = child.stderr.take() {
-                let _ = stderr.read_to_string(&mut message);
-            }
+            let message = drained
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_default();
+            let message = String::from_utf8_lossy(&message);
             return Err(Error::Io(std::io::Error::other(format!(
                 "{} exited with {status}: {}",
                 program.display(),
@@ -499,8 +511,21 @@ mod tests {
             )
             .is_err()
         );
-        let failing = script(dir.path(), "exit 3")?;
-        assert!(permissions_request(&failing, dir.path(), "", "camera", None).is_err());
+        let failing = script(
+            dir.path(),
+            "printf 'fixture failed\n' >&2; dd if=/dev/zero bs=65536 count=32 >&2 2>/dev/null; exit 3",
+        )?;
+        let failure = permissions_request(
+            &failing,
+            dir.path(),
+            "",
+            "camera",
+            Some(Duration::from_secs(3)),
+        )
+        .err()
+        .ok_or("expected the helper to fail")?;
+        assert!(failure.to_string().contains("fixture failed"));
+        assert!(failure.to_string().contains("exit status: 3"));
         Ok(())
     }
 
