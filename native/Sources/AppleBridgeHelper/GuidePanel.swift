@@ -65,8 +65,9 @@ final class GuideController: ObservableObject {
 
     func tick() async {
         guard let step = flow.current else { return finish() }
-        if step.kind == .drag {
-            await dragTick(step)
+        let windows = step.kind == .drag ? ScreenGeometry.windows() : nil
+        if let windows {
+            await dragTick(step, windows: windows)
         } else if flow.moment == .asking, askedPrompt != step.id {
             askedPrompt = step.id
             ghost.hide()
@@ -77,18 +78,18 @@ final class GuideController: ObservableObject {
             if allowed { flow.allow() } else if outcome == .timedOut { flow.skip(); save(); return } else { flow.decline() }
             await advance(after: allowed ? 1.1 : 1.8)
         }
-        place()
+        place(windows: windows)
     }
 
-    func dragTick(_ step: GuideStep) async {
-        let dialog = ScreenGeometry.dialogShowing
+    func dragTick(_ step: GuideStep, windows: [ScreenGeometry.Window]) async {
+        let dialog = ScreenGeometry.dialogShowing(in: windows)
         sheetUp = dialog
         if openedPane != step.id, !dialog, let url = step.settingsURL {
             openedPane = step.id
             paneReopened = false
             paneOpenedAt = Date()
             NSWorkspace.shared.open(url)
-        } else if !paneReopened, !dialog, let opened = paneOpenedAt, Date().timeIntervalSince(opened) > 1.6, ScreenGeometry.settingsWindow != nil, let url = step.settingsURL {
+        } else if !paneReopened, !dialog, let opened = paneOpenedAt, Date().timeIntervalSince(opened) > 1.6, ScreenGeometry.settingsWindow(in: windows) != nil, let url = step.settingsURL {
             paneReopened = true
             NSWorkspace.shared.open(url)
         }
@@ -141,11 +142,11 @@ final class GuideController: ObservableObject {
         }
     }
 
-    func place() {
+    func place(windows: [ScreenGeometry.Window]? = nil) {
         guard !flow.finished || !panel.isVisible else { return ghost.hide() }
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         let size = panel.frame.size
-        settingsFrame = flow.current?.kind == .drag ? ScreenGeometry.settingsWindow : nil
+        settingsFrame = flow.current?.kind == .drag ? ScreenGeometry.settingsWindow(in: windows ?? ScreenGeometry.windows()) : nil
         var origin: CGPoint
         if let settings = settingsFrame {
             let sidebarEdge = settings.minX + min(232, settings.width * 0.32)
@@ -182,7 +183,8 @@ final class GuideController: ObservableObject {
 
     func granted(_ ids: Set<String>) async -> Set<String> {
         var result = Set<String>()
-        let native = await NewPermissions.status()
+        let local: Set<String> = ["contacts", "calendar", "reminders", "full_disk_access", "screen_recording"]
+        let native = ids.isSubset(of: local) ? [:] : await NewPermissions.status()
         for id in ids {
             switch id {
             case "contacts": if CNContactStore.authorizationStatus(for: .contacts) == .authorized { result.insert(id) }

@@ -265,7 +265,6 @@ public actor AppleSession {
             return (started.descriptor, {
                 changes.cancel()
                 serving.cancel()
-                shutdown(descriptor, SHUT_RDWR)
                 started.stop()
             })
         })

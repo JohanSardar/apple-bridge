@@ -12,18 +12,29 @@ public enum AudioQueries {
         if SpeechTranscriber.isAvailable, let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale) {
             let transcriber = SpeechTranscriber(locale: supported, preset: .timeIndexedTranscriptionWithAlternatives)
             if await AssetInventory.status(forModules: [transcriber]) == .installed {
-                return try await transcribe(data, transcriber: transcriber, language: supported.identifier)
+                return try await transcribe(data, fileExtension: audioExtension(data, path: args["file"].string), transcriber: transcriber, language: supported.identifier)
             }
         }
         let status = SFSpeechRecognizer.authorizationStatus()
         let reason = status == .notDetermined ? "Speech Recognition authorization for the Helper is not_determined" : "On-device SpeechTranscriber assets are unavailable"
         return .object(["status": .string("unavailable"), "reason": .string(reason), "analyzer_reason": .string("SpeechTranscriber unavailable or locale assets not installed")])
     }
-    private static func transcribe(_ data: Data, transcriber: SpeechTranscriber, language: String) async throws -> JSON {
+    private static func audioExtension(_ data: Data, path: String) -> String {
+        let fileExtension = URL(fileURLWithPath: path).pathExtension
+        if !fileExtension.isEmpty { return fileExtension }
+        let header = Array(data.prefix(8))
+        if header.dropFirst(4).elementsEqual("ftyp".utf8) { return "m4a" }
+        if header.starts(with: "ID3".utf8) || header.starts(with: [0xff, 0xfb]) { return "mp3" }
+        if header.starts(with: "RIFF".utf8) { return "wav" }
+        return ""
+    }
+
+    private static func transcribe(_ data: Data, fileExtension: String, transcriber: SpeechTranscriber, language: String) async throws -> JSON {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: directory) }
-        let path = directory.appendingPathComponent("input.wav")
+        let input = directory.appendingPathComponent("input")
+        let path = fileExtension.isEmpty ? input : input.appendingPathExtension(fileExtension)
         try data.write(to: path)
         let file: AVAudioFile
         do { file = try AVAudioFile(forReading: path) } catch { throw SourceFault(.invalid, "audio_unreadable") }

@@ -181,7 +181,7 @@ public actor PhotosSource: Source {
         return result
     }
 
-    private func placeSummary(_ args: JSON) async throws -> JSON {
+    private nonisolated func placeSummary(_ args: JSON) async throws -> JSON {
         try fields(args, ["start", "end", "include_hidden", "include_screenshots"])
         let options = PHFetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]

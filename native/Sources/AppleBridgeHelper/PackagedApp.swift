@@ -43,6 +43,10 @@ final class PackagedApp: NSObject, NSApplicationDelegate {
                 let requests = data.flatMap { try? JSONDecoder().decode(ConnectorList.self, from: $0) }?.connectors ?? []
                 idle = requests.isEmpty && self.approvals.request == nil ? idle + 1 : 0
                 if idle >= 30 { NSApplication.shared.terminate(nil); return }
+                if self.approvals.deciding || !self.approvals.outcome.isEmpty {
+                    try? await Task.sleep(for: .seconds(1))
+                    continue
+                }
                 if let shown = self.approvals.request, let fresh = requests.first(where: { $0.id == shown.id }), fresh != shown {
                     self.approvals.request = fresh
                 } else if let shown = self.approvals.request, !requests.contains(where: { $0.id == shown.id }) {
@@ -63,6 +67,7 @@ final class PackagedApp: NSObject, NSApplicationDelegate {
     func present() {
         let pointer = NSEvent.mouseLocation
         let screen = (NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) } ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        approvalPanel.contentView?.layoutSubtreeIfNeeded()
         if let fitting = approvalPanel.contentView?.fittingSize { approvalPanel.setContentSize(fitting) }
         let size = approvalPanel.frame.size
         approvalPanel.setFrameOrigin(NSPoint(x: screen.midX - size.width / 2, y: screen.maxY - size.height - screen.height * 0.16))
@@ -82,14 +87,17 @@ final class PackagedApp: NSObject, NSApplicationDelegate {
     }
 
     func decide(_ request: ConnectorRequest, allow: Bool, options: [String], executable: String?) {
+        guard !approvals.deciding, approvals.outcome.isEmpty, approvals.request == request else { return }
+        approvals.deciding = true
         Task { @MainActor in
             let result = await Task.detached { Self.connectorCommand([allow ? "allow" : "deny", "--request", request.id, "--code", request.code] + options, labExecutable: executable) }.value
-            approvals.decided = request.client_name
-            approvals.request = nil
             approvals.outcome = result == nil ? "That request expired. Start again from the app." : allow ? "\(request.client_name) is connected" : "Not allowed"
+            approvals.request = nil
+            approvals.deciding = false
             fit()
             try? await Task.sleep(for: .seconds(1.6))
-            if approvals.request == nil { approvalPanel.orderOut(nil) }
+            approvalPanel.orderOut(nil)
+            approvals.outcome = ""
         }
     }
 

@@ -16,8 +16,13 @@ public enum SpeechQueries {
         let path = directory.appendingPathComponent("speech.wav")
         let output = SpeechOutput(path)
         synth.write(AVSpeechUtterance(string: text)) { buffer in output.accept(buffer) }
-        defer { synth.stopSpeaking(at: .immediate) }
+        defer {
+            output.close()
+            synth.stopSpeaking(at: .immediate)
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(120))
         while !output.finished {
+            guard ContinuousClock.now < deadline else { throw SourceFault(.unavailable, "speech_synthesis_timed_out") }
             try await Task.sleep(for: .milliseconds(20))
         }
         guard !output.failed else { throw SourceFailure.unavailable }
@@ -36,6 +41,12 @@ private final class SpeechOutput: @unchecked Sendable {
     init(_ path: URL) { self.path = path }
     var failed: Bool { lock.lock(); defer { lock.unlock() }; return failure }
     var finished: Bool { lock.lock(); defer { lock.unlock() }; return done }
+    func close() {
+        lock.lock()
+        done = true
+        file = nil
+        lock.unlock()
+    }
     func accept(_ buffer: AVAudioBuffer) {
         lock.lock()
         defer { lock.unlock() }

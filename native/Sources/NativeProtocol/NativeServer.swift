@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 import SourceSupport
 
 public struct NativeFacts: Sendable {
@@ -33,6 +34,7 @@ public actor NativeServer {
         let facts: NativeFacts
         let expiry: Date
     }
+    private static let logger = Logger(subsystem: "dev.applebridge.helper", category: "native-facts")
     private let adapter: any NativeAdapter
     private var fence: UInt64 = 0
     private var opened = false
@@ -88,7 +90,13 @@ public actor NativeServer {
     }
 
     public func changed(source: String, generation: String) {
-        try? wire?.send(.object(["t": .string("Changed"), "source": .string(source), "generation": .string(generation)]))
+        guard opened, let wire else { return }
+        do {
+            try wire.send(.object(["t": .string("Changed"), "source": .string(source), "generation": .string(generation)]))
+        } catch {
+            Self.logger.error("Failed to send a native change notification")
+            wire.shutdown()
+        }
     }
 
     private func page(_ frame: JSON) async throws -> JSON {
@@ -137,19 +145,34 @@ public actor NativeServer {
         let link = try NativeWire(descriptor: descriptor)
         wire = link
         defer { wire = nil }
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            while !Task.isCancelled {
-                let frame = try await link.receiveOffPool()
-                let hello = frame["t"].string == "Hello"
-                guard hello == !opened else { throw SourceFailure.invalid }
-                if hello {
-                    try link.send(await handle(frame))
-                    if !opened { throw SourceFailure.invalid }
-                } else {
-                    group.addTask(executorPreference: BlockingWorkExecutor.frames) { try link.send(await self.handle(frame)) }
+        try await withTaskCancellationHandler {
+            let hello = try await link.receiveOffPool()
+            guard hello["t"].string == "Hello" else { throw SourceFailure.invalid }
+            try link.send(await handle(hello))
+            guard opened else { throw SourceFailure.invalid }
+            try await withThrowingTaskGroup(of: JSON?.self) { group in
+                defer { link.shutdown() }
+                group.addTask { try await link.receiveOffPool() }
+                while let result = try await group.next() {
+                    try Task.checkCancellation()
+                    guard let frame = result else { continue }
+                    guard frame["t"].string != "Hello" else { throw SourceFailure.invalid }
+                    group.addTask { try await link.receiveOffPool() }
+                    group.addTask(executorPreference: BlockingWorkExecutor.frames) {
+                        let reply = await self.handle(frame)
+                        try Task.checkCancellation()
+                        do {
+                            try link.send(reply)
+                        } catch {
+                            Self.logger.error("Failed to send a native request reply")
+                            throw error
+                        }
+                        return nil
+                    }
                 }
             }
-            group.cancelAll()
+        } onCancel: {
+            link.shutdown()
         }
     }
 }

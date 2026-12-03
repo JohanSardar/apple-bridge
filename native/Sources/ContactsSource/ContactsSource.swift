@@ -163,9 +163,16 @@ public final class ContactsSource: Source {
         let activity = ForegroundActivity.shared.begin()
         defer { ForegroundActivity.shared.end(activity) }
         meIdentifier = try? store.unifiedMeContactWithKeys(toFetch: [CNContactIdentifierKey as NSString]).identifier
-        let current = try readEverything([:])
-        guard authorized else { throw SourceFailure.permissionMissing }
-        return SourceEnumeration(generation: generation, rows: current.keys.sorted().compactMap { current[$0] }, handles: blobHandles())
+        let previousBlobs = blobs
+        blobs = [:]
+        do {
+            let current = try readEverything([:])
+            guard authorized else { throw SourceFailure.permissionMissing }
+            return SourceEnumeration(generation: generation, rows: current.keys.sorted().compactMap { current[$0] }, handles: blobHandles())
+        } catch {
+            blobs = previousBlobs
+            throw error
+        }
     }
     public func revalidate(_ identities: [JSON]) async throws -> [String] {
         guard authorized else { throw SourceFailure.permissionMissing }

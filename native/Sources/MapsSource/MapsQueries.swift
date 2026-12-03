@@ -194,18 +194,25 @@ public enum MapsQueries {
 private final class CurrentFix: NSObject, @preconcurrency CLLocationManagerDelegate {
     private let manager = CLLocationManager()
     private var pending: CheckedContinuation<CLLocation, any Error>?
+    private var cancelled = false
 
     func sample() async throws -> CLLocation {
         guard manager.authorizationStatus == .authorizedAlways else { throw SourceFailure.permissionMissing }
         return try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            return try await withCheckedThrowingContinuation { continuation in
+            try await withCheckedThrowingContinuation { continuation in
+                guard !cancelled, !Task.isCancelled else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 pending = continuation
                 manager.delegate = self
                 manager.requestLocation()
             }
         } onCancel: {
-            Task { @MainActor in self.finish(.failure(CancellationError())) }
+            Task { @MainActor in
+                self.cancelled = true
+                self.finish(.failure(CancellationError()))
+            }
         }
     }
 

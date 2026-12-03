@@ -88,16 +88,24 @@ public struct SystemCaptureProvider: CaptureProvider {
             configuration.showsCursor = false
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
             let output = directory.appendingPathComponent(UUID().uuidString + ".png")
+            var produced = false
+            defer { if !produced { try? FileManager.default.removeItem(at: output) } }
+            try Task.checkCancellation()
             guard let destination = CGImageDestinationCreateWithURL(output as CFURL, UTType.png.identifier as CFString, 1, nil) else { throw SourceFailure.unavailable }
             CGImageDestinationAddImage(destination, image, nil)
             guard CGImageDestinationFinalize(destination) else { throw SourceFailure.unavailable }
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: output.path)
+            try Task.checkCancellation()
+            produced = true
             return CaptureArtifact(url: output, width: image.width, height: image.height)
         }
         if operation == "capture.record_audio" {
             guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { throw SourceFailure.permissionMissing }
             guard AVCaptureDevice.default(for: .audio) != nil else { throw SourceFailure.unavailable }
             let output = directory.appendingPathComponent(UUID().uuidString + ".m4a")
+            var produced = false
+            defer { if !produced { try? FileManager.default.removeItem(at: output) } }
+            try Task.checkCancellation()
             let recorder = try AVAudioRecorder(url: output, settings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44100, AVNumberOfChannelsKey: 1, AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue])
             defer { recorder.stop() }
             guard recorder.record(forDuration: args["seconds"].number) else { throw SourceFailure.unavailable }
@@ -105,6 +113,8 @@ public struct SystemCaptureProvider: CaptureProvider {
             recorder.stop()
             let duration = try await AVURLAsset(url: output).load(.duration).seconds
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: output.path)
+            try Task.checkCancellation()
+            produced = true
             return CaptureArtifact(url: output, duration: duration)
         }
         guard operation == "print.document" else { throw SourceFailure.unsupported }

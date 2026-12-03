@@ -88,7 +88,7 @@ actor PhotoTransfers {
         if !display && args["resource_key"] != .null {
             guard try string(args, "resource_key", maximum: 64) == resourceKey(resources[index], asset: photo) else { throw SourceFault(.conflict, "resource_changed") }
         }
-        let network = try boolean(args, "network_access", default: false)
+        let network = try boolean(args, "network_access", default: true)
         let maximum = try integer(args, "max_bytes", default: 8 << 30, maximum: 64 << 30, minimum: 1)
         try Task.checkCancellation()
         if !initialized {

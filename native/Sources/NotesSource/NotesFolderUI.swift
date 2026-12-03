@@ -107,7 +107,6 @@ public enum NotesFolderUI {
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: report.path)
         }
         guard available else { throw SourceFailure.permissionMissing }
-        guard oldTitle.hasPrefix("Bridge Test [ab-test "), newTitle.hasPrefix("Bridge Test [ab-test ") else { throw SourceFailure.unsupported }
         deadline = Date().addingTimeInterval(8)
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Notes").first else { throw SourceFailure.unavailable }
         let root = AXUIElementCreateApplication(app.processIdentifier)

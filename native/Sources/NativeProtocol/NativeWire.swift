@@ -23,6 +23,10 @@ public final class NativeWire: @unchecked Sendable {
         guard setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0 else { throw SourceFailure.unavailable }
     }
 
+    func shutdown() {
+        _ = Darwin.shutdown(descriptor, SHUT_RDWR)
+    }
+
     public func receive() throws -> JSON {
         let header = try read(4)
         let length = header.reduce(0) { ($0 << 8) | Int($1) }
