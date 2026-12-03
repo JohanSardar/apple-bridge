@@ -501,19 +501,14 @@ impl BlobTransfers {
         writer: &Writer,
         frame: &FeedFrame,
     ) -> Result<(), Error> {
-        if self.blob_queue.is_empty()
+        let changed = matches!(frame.t.as_str(), "Welcome" | "SnapshotEnd")
+            || frame.batch.as_ref().is_some_and(|batch| !batch.partial);
+        let retry = self.blob_queue.is_empty()
             && self.active_blob.is_none()
-            && [
-                "Welcome",
-                "Heartbeat",
-                "SnapshotEnd",
-                "Batch",
-                "BlobAvailable",
-            ]
-            .contains(&frame.t.as_str())
-        {
+            && matches!(frame.t.as_str(), "Heartbeat" | "BlobAvailable");
+        if changed || retry {
             let mut refs = client.state.lock().await.blob_references()?;
-            if let Some(blobs) = &client.blobs {
+            if changed && let Some(blobs) = &client.blobs {
                 blobs.lock().await.protect_references(
                     refs.iter()
                         .map(|reference| ab_blobs::Reference {
@@ -543,8 +538,12 @@ impl BlobTransfers {
                 None => std::collections::HashSet::new(),
             };
             let mut seen = std::collections::HashSet::new();
+            self.blob_queue.clear();
             self.blob_queue.extend(refs.into_iter().filter(|reference| {
-                !reference.awaiting_variants
+                self.active_blob
+                    .as_ref()
+                    .is_none_or(|digest| digest.as_str() != reference.digest)
+                    && !reference.awaiting_variants
                     && !matches!(reference.state.as_str(), "offloaded" | "missing")
                     && !offloaded.contains(&reference.digest)
                     && seen.insert(reference.digest.clone())

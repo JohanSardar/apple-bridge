@@ -763,6 +763,15 @@ mod remote_agent_tests {
             authenticated.grants,
             [Grant::parse("calendar:read").unwrap()]
         );
+        assert!(
+            authority
+                .authorize(&authenticated, &Grant::parse("calendar:read").unwrap())
+                .is_ok()
+        );
+        assert!(matches!(
+            authority.authorize(&authenticated, &Grant::parse("calendar:write").unwrap()),
+            Err(crate::Error::Unauthorized)
+        ));
         for requested in ["", "calendar:read offline_access"] {
             let retry = refresh(initial, requested).unwrap();
             assert_eq!(retry.access_token, narrowed.access_token);

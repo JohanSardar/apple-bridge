@@ -34,14 +34,16 @@ impl LocalGateway {
             record = self.state.command(&id)?;
             if resolvable(&record) {
                 let collection = self.actions.collection(&record.command)?;
-                let frame = self
-                    .peer
-                    .exchange(IpcFrame {
+                let frame = tokio::time::timeout(
+                    super::outcome_timeout(&record.command),
+                    self.peer.exchange(IpcFrame {
                         t: "Resolve".into(),
                         command_id: id,
                         ..IpcFrame::default()
-                    })
-                    .await?;
+                    }),
+                )
+                .await
+                .map_err(|_| Code::Deadline)??;
                 record = self
                     .apply_outcome(principal, record, frame, &collection)
                     .await?;
@@ -69,9 +71,8 @@ impl LocalGateway {
     }
     pub fn approvals(&self) -> Result<Vec<CommandRecord>, Error> {
         self.state
-            .commands()?
+            .pending_approvals()?
             .into_iter()
-            .filter(|record| record.state == State::AwaitingApproval)
             .map(|record| self.expire(record))
             .filter(|record| {
                 record

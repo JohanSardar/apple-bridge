@@ -379,6 +379,7 @@ impl Authority {
         let current = self.principal(&p.id)?;
         if current.kind == "agent" && current.level == "read" && grant.as_str().ends_with(":write")
             || !subset(std::slice::from_ref(grant), &current.grants)
+            || !subset(std::slice::from_ref(grant), &p.grants)
         {
             return Err(Error::Unauthorized);
         }

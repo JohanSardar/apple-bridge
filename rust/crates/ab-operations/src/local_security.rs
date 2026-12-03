@@ -776,6 +776,24 @@ async fn inline_documents_still_reach_the_helper_and_large_ones_are_staged_priva
 }
 
 #[tokio::test]
+async fn a_mime_wrapped_document_can_fill_the_decoded_limit() {
+    let f = fixture();
+    let bytes = vec![b'x'; 8 << 20];
+    let encoded = STANDARD.encode(&bytes);
+    let mut wrapped = String::new();
+    for line in encoded.as_bytes().chunks(76) {
+        wrapped.push_str(std::str::from_utf8(line).expect("base64"));
+        wrapped.push_str("\r\n");
+    }
+    let p = principal("agent:reader", "agent", "read", &["pdf:read"]);
+    f.gateway
+        .query(&p, query("pdf.text", &json!({"data_base64": wrapped})))
+        .await
+        .expect("at the decoded limit");
+    assert_eq!(f.peer.0.staged.lock().expect("staged").as_slice(), &[bytes]);
+}
+
+#[tokio::test]
 async fn an_owned_query_blob_is_the_way_to_read_a_files_result() {
     let f = fixture();
     let bytes = b"%PDF-synthetic-files-read".to_vec();

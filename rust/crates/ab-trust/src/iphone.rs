@@ -216,8 +216,12 @@ impl Authority {
             let key = decode(pair.key.as_deref().ok_or(Error::Unauthorized)?)?;
             let mut mac = Hmac::<Sha256>::new_from_slice(&key).map_err(|_| Error::Invalid)?;
             mac.update(&message);
-            mac.verify_slice(&decode(&req.proof)?)
-                .map_err(|_| Error::Unauthorized)?;
+            if let Err(error) = decode(&req.proof)
+                .and_then(|proof| mac.verify_slice(&proof).map_err(|_| Error::Unauthorized))
+            {
+                raw["attempts"] = (pair.attempts + 1).into();
+                return Ok(Err(error));
+            }
             let id = format!("iphone:{}", ulid::Ulid::new());
             let mut response = Hmac::<Sha256>::new_from_slice(&key).map_err(|_| Error::Invalid)?;
             response.update(&pair_response_message(
@@ -249,12 +253,12 @@ impl Authority {
                 jiff::Timestamp::now().to_string().into(),
             );
             d.principals.push(p);
-            Ok(Device {
+            Ok(Ok(Device {
                 id,
                 gateway_key,
                 pair_proof,
-            })
-        })
+            }))
+        })?
     }
     pub fn verify_iphone(&self, path: &str, req: &Request) -> Result<(Principal, Vec<u8>), Error> {
         let p = self.principal(&req.device_id)?;

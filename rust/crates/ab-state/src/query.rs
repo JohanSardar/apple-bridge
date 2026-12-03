@@ -15,8 +15,7 @@ impl<Role> State<Role> {
             "INSERT INTO query_blobs VALUES(?,?,?,?,?)",
             params![id, principal, scope, serde_json::to_vec(blobs)?, now + 3600],
         )?;
-        tx.execute("DELETE FROM blob_reference_sets WHERE owner IN (SELECT id FROM query_blobs WHERE expires<?)", [now])?;
-        tx.execute("DELETE FROM query_blobs WHERE expires<?", [now])?;
+        prune_expired(&tx, now)?;
         let refs = blobs
             .as_array()
             .ok_or(ErrorCode::Invalid)?
@@ -27,7 +26,7 @@ impl<Role> State<Role> {
             "INSERT INTO blob_reference_sets VALUES(?,?)",
             params![id, serde_json::to_vec(&refs)?],
         )?;
-        crate::commit(tx)
+        crate::protection::commit(tx, self.blob_protection.as_ref())
     }
     pub fn query_blob_grant(&self, principal: &str, id: &str) -> Result<(String, Value)> {
         let (scope, payload): (String, Vec<u8>) = self
@@ -40,4 +39,12 @@ impl<Role> State<Role> {
             .map_err(|_| ErrorCode::Forbidden)?;
         Ok((scope, serde_json::from_slice(&payload)?))
     }
+}
+pub(crate) fn prune_expired(tx: &crate::Transaction<'_>, now: i64) -> Result<()> {
+    tx.execute(
+        "DELETE FROM blob_reference_sets WHERE owner IN (SELECT id FROM query_blobs WHERE expires<=?)",
+        [now],
+    )?;
+    tx.execute("DELETE FROM query_blobs WHERE expires<=?", [now])?;
+    Ok(())
 }

@@ -5,6 +5,9 @@ use std::sync::Arc;
 pub type ReferenceSet = HashMap<String, Vec<Value>>;
 pub trait BlobProtection: std::fmt::Debug + Send + Sync {
     fn delta(&self, references: &ReferenceSet, committed: bool) -> Result<()>;
+    fn reconcile(&self, references: &ReferenceSet) -> Result<()> {
+        self.delta(references, true)
+    }
 }
 pub(crate) fn owner(db: &Connection, name: &str) -> Result<Vec<Value>> {
     let mut refs = Vec::new();
@@ -64,20 +67,22 @@ impl crate::State<crate::Gateway> {
         commit(tx, self.blob_protection.as_ref())
     }
     pub fn set_blob_protection(&mut self, hook: Arc<dyn BlobProtection>) -> Result<()> {
+        let tx = self.db.transaction()?;
+        crate::query::prune_expired(&tx, crate::replay::now().as_second())?;
         let mut refs = ReferenceSet::new();
-        let mut stmt = self
-            .db
-            .prepare("SELECT owner FROM blob_refs UNION SELECT owner FROM blob_reference_sets")?;
+        let mut stmt =
+            tx.prepare("SELECT owner FROM blob_refs UNION SELECT owner FROM blob_reference_sets")?;
         for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
             let name = row?;
-            refs.insert(name.clone(), owner(&self.db, &name)?);
+            refs.insert(name.clone(), owner(&tx, &name)?);
         }
+        drop(stmt);
         for (id, list) in &self.snapshot_refs {
             refs.insert(format!("snapshot:{id}"), list.clone());
         }
-        hook.delta(&refs, true)?;
-        drop(stmt);
-        self.db.execute("DELETE FROM blob_ref_changes", [])?;
+        tx.execute("DELETE FROM blob_ref_changes", [])?;
+        tx.commit()?;
+        hook.reconcile(&refs)?;
         self.blob_protection = Some(hook);
         Ok(())
     }

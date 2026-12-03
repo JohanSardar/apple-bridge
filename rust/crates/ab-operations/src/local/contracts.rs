@@ -70,6 +70,13 @@ pub trait GatewayState: Debug + Send + Sync {
         self.transition(None, record)
     }
     fn commands(&self) -> Result<Vec<CommandRecord>, Error>;
+    fn pending_approvals(&self) -> Result<Vec<CommandRecord>, Error> {
+        Ok(self
+            .commands()?
+            .into_iter()
+            .filter(|record| record.state == State::AwaitingApproval)
+            .collect())
+    }
     fn visible_commands(
         &self,
         principal: &Principal,

@@ -267,12 +267,12 @@ fn stored_record(bytes: &[u8]) -> Result<Option<Record>> {
 fn stored_change(bytes: &[u8]) -> Result<Option<Change>> {
     stored_row(bytes, |row| &row["record"])
 }
-fn decoded_rows(
+fn decoded_rows<T>(
     db: &Connection,
     sql: &str,
     args: &[&dyn rusqlite::ToSql],
-    decode: fn(&[u8]) -> Result<Option<Record>>,
-) -> Result<Vec<Record>> {
+    decode: fn(&[u8]) -> Result<Option<T>>,
+) -> Result<Vec<T>> {
     let mut stmt = db.prepare_cached(sql)?;
     let mut rows = stmt.query(args)?;
     let mut out = Vec::new();
@@ -644,28 +644,29 @@ impl<Role> State<Role> {
             .map(|(s, _)| s)
             .collect();
         let sources = serde_json::to_string(&sources)?;
-        let mut sql="SELECT payload FROM records WHERE (?1='' OR collection=?1) AND (?2='' OR id=?2) AND (deleted=0 OR ?3) AND (collection,id)>(?4,?5) AND source IN (SELECT value FROM json_each(?6))".to_owned();
+        let mut sql = "SELECT payload FROM records WHERE (deleted=0 OR ?) AND (collection,id)>(?,?) AND source IN (SELECT value FROM json_each(?))".to_owned();
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&query.include_deleted, &ac, &ai, &sources];
+        if !query.collection.is_empty() {
+            sql.push_str(" AND collection=?");
+            args.push(&query.collection);
+        }
+        if !query.id.is_empty() {
+            sql.push_str(" AND id=?");
+            args.push(&query.id);
+        }
         let terms = query
             .text
             .split_whitespace()
             .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
             .collect::<Vec<_>>()
             .join(" AND ");
-        if !query.text.is_empty() {
-            sql.push_str(" AND (collection,id) IN (SELECT collection,id FROM records_fts WHERE records_fts MATCH ?7)");
+        if !terms.is_empty() {
+            sql.push_str(" AND (collection,id) IN (SELECT collection,id FROM records_fts WHERE records_fts MATCH ?)");
+            args.push(&terms);
         }
         sql.push_str(" ORDER BY collection,id");
         let mut stmt = tx.prepare_cached(&sql)?;
-        let base: [&dyn rusqlite::ToSql; 7] = [
-            &query.collection,
-            &query.id,
-            &query.include_deleted,
-            &ac,
-            &ai,
-            &sources,
-            &terms,
-        ];
-        let mut rows = stmt.query(&base[..if query.text.is_empty() { 6 } else { 7 }])?;
+        let mut rows = stmt.query(args.as_slice())?;
         let limit = if query.limit == 0 { 1000 } else { query.limit };
         while let Some(row) = rows.next()? {
             let raw: Vec<u8> = row.get(0)?;
@@ -716,6 +717,27 @@ impl<Role> State<Role> {
             return Err(ErrorCode::NotFound.into());
         }
         Ok(out)
+    }
+    pub fn records_referencing_blob(
+        &self,
+        visibility: &Visibility,
+        digest: &str,
+    ) -> Result<Vec<Record>> {
+        known_records(
+            &self.db,
+            "SELECT r.payload FROM blob_refs b INDEXED BY blob_refs_digest
+             CROSS JOIN records r ON r.id=substr(b.owner, 8)
+             WHERE b.digest=? AND b.owner GLOB 'record:*' AND r.deleted=0
+             ORDER BY r.collection,r.id",
+            &[&digest],
+        )?
+        .into_iter()
+        .filter_map(|record| match allows(visibility, &record) {
+            Ok(true) => Some(project(record, visibility)),
+            Ok(false) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect()
     }
     pub fn changes(&self, visibility: Visibility, cursor: Cursor) -> Result<Changes> {
         self.check_cursor(&cursor)?;

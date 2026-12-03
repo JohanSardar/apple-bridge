@@ -78,3 +78,32 @@ fn search_tracks_message_updates_without_stale_or_duplicate_matches() -> Check {
     assert_eq!(matches(&state, "paper boats")?, untouched);
     Ok(())
 }
+
+#[test]
+fn whitespace_reads_a_record_by_id_without_searching() -> Check {
+    let home = tempfile::tempdir()?;
+    let mut state = State::<Gateway>::open(home.path())?;
+    commit(
+        &mut state,
+        "",
+        "seed",
+        &[
+            observation("target", "paper boats"),
+            observation("other", "garden"),
+        ],
+    )?;
+    let id = matches(&state, "paper boats")?.pop().ok_or("target")?;
+    let visibility = Visibility::from([("messages".into(), true)]);
+    let result = state.read(
+        &visibility,
+        &ReadQuery {
+            collection: "messages.message".into(),
+            id: id.clone(),
+            text: " \n\t ".into(),
+            ..ReadQuery::default()
+        },
+    )?;
+    assert_eq!(result.records.len(), 1);
+    assert_eq!(result.records[0].id.as_str(), id);
+    Ok(())
+}

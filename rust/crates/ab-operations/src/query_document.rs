@@ -172,12 +172,11 @@ impl LocalQueryStore {
             .as_str()
             .filter(|s| s.len() > inline_limit)
         {
+            let encoded = encoded.replace(['\r', '\n'], "");
             if encoded.len() > (8_usize << 20).div_ceil(3) * 4 {
                 return Err(document_size(false));
             }
-            let data = STANDARD
-                .decode(encoded.replace(['\r', '\n'], ""))
-                .map_err(|_| Code::Invalid)?;
+            let data = STANDARD.decode(encoded).map_err(|_| Code::Invalid)?;
             if data.is_empty() || data.len() > 8 << 20 {
                 return Err(document_size(data.is_empty()));
             }

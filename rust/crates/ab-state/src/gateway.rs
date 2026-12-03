@@ -410,7 +410,7 @@ impl State<Gateway> {
         {
             resolve(&tx, c, o, true)?;
         }
-        let index = contact_index(&tx)?;
+        let mut index = None;
         let mut refresh = false;
         for o in observations {
             if o.kind == "alias" {
@@ -470,7 +470,11 @@ impl State<Gateway> {
                     serde_json::from_str(o.data.as_ref().ok_or(ErrorCode::Invalid)?.get())?;
                 references(&tx, c, &mut value)?;
                 if o.collection == "messages.handle" {
-                    link(&mut value, &index)?;
+                    let contacts = match &index {
+                        Some(contacts) => contacts,
+                        None => index.insert(contact_index(&tx)?),
+                    };
+                    link(&mut value, contacts)?;
                 }
                 if o.collection == "notes.note" {
                     note_version(old.as_ref(), &mut value)?;
