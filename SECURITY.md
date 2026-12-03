@@ -1,11 +1,28 @@
-# Reporting a vulnerability
+# Security Policy
 
-Report suspected vulnerabilities privately: use [Report a vulnerability](https://github.com/JohanSardar/apple-bridge/security/advisories/new) on GitHub, which opens a private advisory only maintainers can see. Do not open a public issue containing exploit details, credentials or personal data.
+Apple Bridge reads sensitive personal data on your Mac (Messages, Mail, Calendar, Notes, Photos, Contacts, and Files). We take security reports seriously.
 
-Include the affected revision, platform, reproduction using synthetic data, expected behavior and observed impact. Remove tokens, personal records and private host addresses from logs and attachments. Maintainers will assess the report and coordinate a fix and disclosure in the private advisory.
+## Reporting a Vulnerability
 
-Apple Bridge is in early access. Only the latest main revision is currently maintained; no released-version support window or response-time guarantee is established. Review permissions and requested access before connecting apps.
+Please **do not** open a public GitHub issue for suspected security vulnerabilities.
 
-## Out of scope today
+Instead, report privately through GitHub Security Advisories:
+- **[Report a vulnerability](https://github.com/JohanSardar/apple-bridge/security/advisories/new)**
 
-Malware already running under the same macOS account can reach Apple Bridge's data. The Helper's launch check narrows this access but does not remove it: malware can run the genuinely signed `bridge` against a home it controls. On a writable copy of the app, it could also swap a file between the check and launch. Whether macOS passes the Helper's permissions to child processes is untested.
+Please include:
+- The affected version or commit SHA and macOS version
+- Minimal reproduction steps using **synthetic data** (never include real messages, tokens, or private addresses)
+- Expected vs. actual behavior and potential impact
+
+We will review the report and coordinate a fix and disclosure inside the private advisory.
+
+## Security Model & Boundaries
+
+- **Local by default:** Apple Bridge listens only on `127.0.0.1` and authenticated local Unix sockets unless you explicitly enable private Tailscale access (`bridge tailscale`).
+- **Explicit consent:** Every new local or remote agent requires explicit owner approval via the native Mac Allow panel (or CLI/paired iPhone) before receiving credentials.
+- **Least privilege:** Agents can be scoped to specific sources and restricted to `--level read` or `--level approve` (confirm before every write).
+
+## Known Scope Limits
+
+- **Same-user malware:** Malware already executing under the same macOS user account can access files and local sockets owned by that user. Apple Bridge narrows casual access with private `0700`/`0600` paths and signed Helper checks, but cannot defend against a compromised local user account.
+- **Early access:** Only the latest `main` revision and latest release are currently maintained. Always review requested scopes before approving an agent.
