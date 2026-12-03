@@ -565,7 +565,7 @@ fn whole_item_reads_are_never_trimmed() {
             "{old}"
         );
     }
-    assert!(crate::mcp_answer::whole(
+    assert!(!crate::mcp_answer::whole(
         "apple_read",
         &input(json!({"reads": [{"operation": "notes.list"}, {"operation": "bridge.get_record"}]}))
     ));
@@ -641,6 +641,18 @@ fn plain_requests_find_the_right_operation_first() -> Check {
         ("read my unread messages", "messages.list_chats"),
         ("email my boss", "mail.send"),
         ("check my inbox", "bridge.list_records/mail.message"),
+        ("how to download a photo", "photos.download"),
+        ("reschedule a meeting", "calendar.update_event"),
+        ("which countries did I visit", "photos.list_places"),
+        ("find selfies", "photos.search"),
+        ("how do I archive an email", "mail.move"),
+        ("find my receipts", "mail.search"),
+        ("find the invoice", "mail.search"),
+        ("commute time", "maps.get_eta"),
+        ("transit time", "maps.get_eta"),
+        ("traffic", "maps.get_eta"),
+        ("how do I turn on DND", "focus.set"),
+        ("webcam", "capture.take_photo"),
         ("get voicemail", "bridge.list_records/voicemail.message"),
         (
             "listen to my voicemails",
@@ -686,7 +698,7 @@ fn plain_requests_find_the_right_operation_first() -> Check {
     ];
     let mut misses = Vec::new();
     for (query, wanted) in cases {
-        let (hits, _) = crate::mcp_find::find(registry, None, query);
+        let (hits, _) = crate::mcp_find::find(registry, None, query, None);
         let names: Vec<String> = hits
             .iter()
             .take(3)
@@ -904,6 +916,12 @@ fn looking_and_finding_rank_reads_above_capture() -> Check {
         ),
         ("read my notes", &["notes.list"]),
         ("show my notes", &["notes.list"]),
+        ("unread emails", &["bridge.list_records/mail.message"]),
+        (
+            "read my emails",
+            &["mail.get_body", "bridge.list_records/mail.message"],
+        ),
+        ("show my messages", &["messages.list_chats"]),
         (
             "how many reminder lists do I have",
             &["reminders.list_lists"],
@@ -911,7 +929,7 @@ fn looking_and_finding_rank_reads_above_capture() -> Check {
     ];
     let mut misses = Vec::new();
     for (query, wanted) in cases {
-        let (hits, _) = crate::mcp_find::find(registry, None, query);
+        let (hits, _) = crate::mcp_find::find(registry, None, query, None);
         let top: Vec<(String, bool)> = hits
             .iter()
             .take(5)

@@ -41,6 +41,7 @@ jiff.workspace = true
 rusqlite.workspace = true
 qrcode = { version = "0.14", default-features = false }
 unicode-width = "0.2"
+tempfile = "3"
 
 [features]
 lab-queries = ["lab-harness", "ab-frontdoor/lab-queries"]
@@ -57,7 +58,6 @@ required-features = ["replica-feed", "lab-harness"]
 futures-util = "0.3"
 ab-session = { path = "../ab-session" }
 lab-demo = { path = "../../lab/lab-demo" }
-tempfile = "3"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

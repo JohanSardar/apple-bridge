@@ -9,7 +9,7 @@ Answer a simple read with one call; no status check or lookup is needed first. A
 - Reminder lists: `apple_read` with `reminders.list_lists`. Reminders: `reminders.list` with `list` (a name such as Groceries) or `smart` (`today`).
 - Notes: `apple_read` with `notes.search` and `text` finds notes by words; `notes.list` lists titles and short previews; `notes.get` with its `id` returns one note's full text. Mail: `mail.search` with `text`, then `mail.get_body`. Any record: `bridge.get_record` with its `id`.
 - Today's events: `calendar_list`. Chats: `messages_read`. People: `contacts_find`.
-- Screen Time: `screen_time_read` (default yesterday). Photos: `photos_find` returns a numbered grid only you see; `photos_show` returns the photo itself for the person.
+- Screen Time: `screen_time_read` (default yesterday). Photos: `photos_find` returns individual full-frame previews; `photos_show` returns the photo itself for the person.
 - Adding: `messages_send`, `reminders_add`, `calendar_add`, `notes_add`.
 - Text across everything: `apple_search`.
 - Anything else: `apple_describe` with a plain `query`, then `apple_read` or `apple_change`.

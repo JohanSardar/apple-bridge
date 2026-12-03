@@ -305,13 +305,6 @@ impl Actions {
             if command.op.starts_with("notes.") {
                 if command.op == "notes.rename_folder" {
                     self.writable_folder(principal, id)?;
-                    if !data["title"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .starts_with("Bridge Test [ab-test")
-                    {
-                        return Err(Code::Unsupported.into());
-                    }
                 }
                 let content_version = data["content_version"]
                     .as_u64()
@@ -542,6 +535,55 @@ mod tests {
         );
         drop(actions);
         std::fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_notes_folder_passes_rename_admission() -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let state = GatewayStore::open(home.path())?;
+        let capture = serde_json::from_value(json!({
+            "source": "notes", "generation": "synthetic", "checkpoint": "one",
+            "observations": [{
+                "collection": "notes.folder", "native_key": "synthetic-folder",
+                "kind": "upsert", "observed_at": "2026-01-01T00:00:00Z",
+                "coverage": {"fields": "full", "missing": null},
+                "data": {"title": "Project Notes"}
+            }]
+        }))?;
+        state.with(|state| state.commit_capture(&capture))?;
+        let folders = state.with(|state| {
+            state.read(
+                &ab_state::Visibility::from([("notes".into(), true)]),
+                &ab_state::ReadQuery {
+                    collection: "notes.folder".into(),
+                    ..Default::default()
+                },
+            )
+        })?;
+        let folder = folders.records.first().ok_or("missing synthetic folder")?;
+        let actions = Actions {
+            state,
+            peer: std::sync::Arc::new(ab_applepeer::Commands::default()),
+        };
+        let principal = Principal {
+            id: "agent:synthetic".into(),
+            kind: "agent".into(),
+            grants: vec!["notes:write".into()],
+            level: "act".into(),
+            resource: String::new(),
+            remote: false,
+            expires_at: None,
+        };
+        let command: Command = serde_json::from_value(json!({
+            "command_id": "cmd_rename",
+            "op": "notes.rename_folder",
+            "args": {"id": folder.id, "title": "Project Archive"},
+            "expected_version": folder.version
+        }))?;
+        let prepared = actions.resolve(&principal, &command)?;
+        assert_eq!(prepared.collection, "notes.folder");
+        assert_eq!(prepared.serialization_key, folder.id.as_str());
         Ok(())
     }
 }

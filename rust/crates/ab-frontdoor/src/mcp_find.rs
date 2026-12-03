@@ -99,12 +99,10 @@ const STOP: &[&str] = &[
     "here",
     "get",
     "show",
-    "tell",
     "give",
     "let",
     "want",
     "need",
-    "like",
     "just",
     "now",
     "today",
@@ -116,7 +114,6 @@ const STOP: &[&str] = &[
     "next",
     "recent",
     "latest",
-    "new",
     "via",
 ];
 
@@ -160,7 +157,11 @@ const SYNONYMS: &[(&str, &[(&str, u32)])] = &[
     ("chat", &[("messages", 6)]),
     ("conversation", &[("messages", 6)]),
     ("dm", &[("messages", 6)]),
-    ("email", &[("mail", 8), ("mail.send", 10)]),
+    ("email", &[("mail", 8)]),
+    ("messag", &[("messages.list_chats", 8)]),
+    ("archiv", &[("mail.move", 14)]),
+    ("receipt", &[("mail.search", 14)]),
+    ("invoice", &[("mail.search", 14)]),
     (
         "inbox",
         &[("mail", 8), ("bridge.list_records/mail.message", 10)],
@@ -234,7 +235,8 @@ const SYNONYMS: &[(&str, &[(&str, u32)])] = &[
     ("pic", &[("photos", 8), ("photos.search", 10)]),
     ("image", &[("photos", 4)]),
     ("selfi", &[("photos", 8), ("photos.search", 10)]),
-    ("countr", &[("photos.list_places", 8)]),
+    ("selfy", &[("photos", 8), ("photos.search", 10)]),
+    ("country", &[("photos.list_places", 8)]),
     ("travel", &[("photos.list_places", 8)]),
     ("trip", &[("photos.list_places", 8)]),
     ("visit", &[("photos.list_places", 6)]),
@@ -244,7 +246,7 @@ const SYNONYMS: &[(&str, &[(&str, u32)])] = &[
     ("slot", &[("calendar.list_free_slots", 12)]),
     ("availabl", &[("calendar.list_free_slots", 10)]),
     ("attachment", &[("messages.list_shared", 12)]),
-    ("pdf", &[("messages.list_shared", 10)]),
+    ("pdf", &[("messages.list_shared", 4)]),
     ("link", &[("messages.list_shared", 10)]),
     ("shar", &[("messages.list_shared", 8)]),
     (
@@ -265,6 +267,9 @@ const SYNONYMS: &[(&str, &[(&str, u32)])] = &[
     ("heart", &[("health.summary", 8)]),
     ("direction", &[("maps.get_directions", 10)]),
     ("drive", &[("maps.get_eta", 8), ("maps.get_directions", 6)]),
+    ("commute", &[("maps.get_eta", 14)]),
+    ("transit", &[("maps.get_eta", 14)]),
+    ("traffic", &[("maps.get_eta", 14)]),
     ("route", &[("maps.get_directions", 8)]),
     ("restaurant", &[("maps.search_nearby", 12)]),
     ("nearby", &[("maps.search_nearby", 10)]),
@@ -278,12 +283,22 @@ const SYNONYMS: &[(&str, &[(&str, u32)])] = &[
     ("speak", &[("speech.say", 12)]),
     ("say", &[("speech.say", 8)]),
     ("ocr", &[("vision.read_text", 14)]),
+    ("dnd", &[("focus.set", 14)]),
     ("focus", &[("focus.set", 12)]),
     ("battery", &[("iphone.get_status", 10)]),
     ("block", &[("iphone.shield_apps", 12)]),
     ("limit", &[("iphone.schedule_screentime", 8)]),
     ("screenshot", &[("capture.take_screenshot", 14)]),
-    ("unread", &[("messages", 2), ("messages.list_chats", 9)]),
+    ("webcam", &[("capture.take_photo", 14)]),
+    (
+        "unread",
+        &[
+            ("messages", 2),
+            ("messages.list_chats", 9),
+            ("mail", 2),
+            ("bridge.list_records/mail.message", 6),
+        ],
+    ),
 ];
 
 const VERBS: &[(&str, &str)] = &[
@@ -311,9 +326,8 @@ const VERBS: &[(&str, &str)] = &[
     ("look", "search"),
     ("lookup", "search"),
     ("seen", "search"),
-    ("text", "send"),
-    ("messag", "send"),
-    ("email", "send"),
+    ("compose", "send"),
+    ("like", "favorite"),
     ("tell", "send"),
     ("list", "list"),
     ("read", "read"),
@@ -352,15 +366,20 @@ fn tokens(text: &str) -> Vec<String> {
 }
 
 fn query_words(query: &str) -> Vec<String> {
-    let mut text = format!(" {} ", query.to_lowercase());
+    let normalized = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let mut text = format!(" {normalized} ");
     for (phrase, token) in PHRASES {
+        let phrase = phrase.replace('-', " ");
         text = text.replace(&format!(" {phrase} "), &format!(" {token} "));
-        text = text.replace(phrase, token);
     }
     let mut seen = BTreeSet::new();
-    text.split(|c: char| !(c.is_alphanumeric() || c == '-'))
-        .map(|w| w.trim_matches('-'))
-        .filter(|w| !w.is_empty() && !STOP.contains(w))
+    text.split_whitespace()
+        .filter(|w| !STOP.contains(w))
         .map(stem)
         .filter(|w| seen.insert(w.clone()))
         .collect()
@@ -416,11 +435,12 @@ fn score(words: &[String], name: &str, domain: &str, summary: &str, about: &str)
 
 const LOOKING: &[&str] = &[
     "find", "show", "look", "see", "read", "list", "what", "which", "how", "many", "view", "get",
-    "check", "open", "search", "where", "who", "when", "did",
+    "check", "open", "search", "where", "who", "when", "did", "unread",
 ];
 
 const ACTING: &[&str] = &[
     "send", "take", "captur", "snap", "record", "shoot", "reply", "mark", "flag", "rename",
+    "archive", "dnd", "webcam",
 ];
 
 fn looking(words: &[String]) -> bool {
@@ -457,11 +477,18 @@ pub(crate) fn find<'a>(
     registry: &'a Registry,
     principal: Option<&'a Principal>,
     query: &str,
+    domain: Option<&str>,
 ) -> (Vec<Hit<'a>>, usize) {
     let words = query_words(query);
     if words.is_empty() {
         return (Vec::new(), 0);
     }
+    let intent = tokens(query);
+    let reading = looking(&intent);
+    let email_request = !reading
+        && (intent.first().is_some_and(|word| word == "email")
+            || intent.iter().any(|word| word == "writ")
+                && words.iter().any(|word| word == "email"));
     let about = |domain: &str| {
         registry
             .domains
@@ -471,6 +498,7 @@ pub(crate) fn find<'a>(
     };
     let mut scored: Vec<(u32, u8, String, Hit<'a>)> = registry
         .visible(principal)
+        .filter(|operation| domain.is_none_or(|domain| domain == operation.domain))
         .filter_map(|operation| {
             let points = score(
                 &words,
@@ -479,6 +507,7 @@ pub(crate) fn find<'a>(
                 &operation.summary,
                 about(&operation.domain),
             );
+            let points = points + u32::from(email_request && operation.public == "mail.send") * 10;
             (points > 0).then(|| {
                 (
                     points,
@@ -494,13 +523,16 @@ pub(crate) fn find<'a>(
             continue;
         }
         let name = format!("bridge.list_records/{}", route.collection);
-        let domain = route.collection.split('.').next().unwrap_or_default();
-        let points = score(&words, &name, domain, route.summary, "");
+        let source = route.collection.split('.').next().unwrap_or_default();
+        if domain.is_some_and(|domain| domain != source && domain != "bridge") {
+            continue;
+        }
+        let points = score(&words, &name, source, route.summary, "");
         if points > 0 {
             scored.push((points, 1, name, Hit::Route(route)));
         }
     }
-    if looking(&tokens(query)) {
+    if reading {
         for (points, _, name, hit) in &mut scored {
             let (changes, domain) = match hit {
                 Hit::Operation(o) => (o.changes && !o.read_only(), o.domain.as_str()),

@@ -125,7 +125,10 @@ pub(crate) async fn call(
                 && input.contains_key("view")
                 && !flag(&input, "verbose")
                 && !input.contains_key("fields"));
-    if !complete_window && !crate::mcp_answer::whole(tool, &input) {
+    if !complete_window
+        && outcome.operation.as_deref() != Some("reads")
+        && !crate::mcp_answer::whole(tool, &input)
+    {
         let offset_pages = !matches!(tool, "apple_search" | "contacts_find")
             && !matches!(
                 outcome.operation.as_deref(),
@@ -439,14 +442,46 @@ impl Call<'_> {
             let operation = self.requested(name)?;
             return Ok(Outcome::ok(self.contract(operation)));
         }
-        if let Some(domain) = text(input, "domain") {
-            let domain = domain.to_lowercase();
-            let Some((_, about)) = self.registry.domains.iter().find(|(d, _)| *d == domain) else {
+        let domain = text(input, "domain").map(str::to_lowercase);
+        let domain_info = if let Some(domain) = domain.as_deref() {
+            let Some((_, about)) = self.registry.domains.iter().find(|(d, _)| d == domain) else {
                 let names: Vec<&String> = self.registry.domains.iter().map(|(d, _)| d).collect();
                 return Err(Problem::new("invalid", format!("unknown domain {domain}"))
                     .field("domain")
                     .expected(json!({ "domains": names })));
             };
+            Some((domain, about))
+        } else {
+            None
+        };
+        if let Some(query) = text(input, "query") {
+            let (hits, total) = crate::mcp_find::find(
+                self.registry,
+                Some(self.principal),
+                query,
+                domain.as_deref(),
+            );
+            let matches: Vec<Value> = hits
+                .iter()
+                .map(|hit| match hit {
+                    crate::mcp_find::Hit::Operation(o) => entry(o),
+                    crate::mcp_find::Hit::Route(r) => json!(route_line(r)),
+                })
+                .collect();
+            let mut value = json!({
+                "query": query,
+                "operations": matches,
+                "total": total,
+                "truncated": total > matches.len(),
+                "next": if matches.is_empty() { "Nothing matched in the requested scope. Try other words or list operations by domain." } else { "Best first. Run one with apple_read or apple_change as in its example." },
+            });
+            if let Some((domain, about)) = domain_info {
+                value["domain"] = json!(domain);
+                value["about"] = json!(about);
+            }
+            return Ok(Outcome::ok(value));
+        }
+        if let Some((domain, about)) = domain_info {
             let operations: Vec<Value> = self
                 .registry
                 .visible(Some(self.principal))
@@ -471,23 +506,6 @@ impl Call<'_> {
                 value["collections"] = json!(routes);
             }
             return Ok(Outcome::ok(value));
-        }
-        if let Some(query) = text(input, "query") {
-            let (hits, total) = crate::mcp_find::find(self.registry, Some(self.principal), query);
-            let matches: Vec<Value> = hits
-                .iter()
-                .map(|hit| match hit {
-                    crate::mcp_find::Hit::Operation(o) => entry(o),
-                    crate::mcp_find::Hit::Route(r) => json!(route_line(r)),
-                })
-                .collect();
-            return Ok(Outcome::ok(json!({
-                "query": query,
-                "operations": matches,
-                "total": total,
-                "truncated": total > matches.len(),
-                "next": if matches.is_empty() { "Nothing matched; try other words, or apple_describe with a domain such as messages." } else { "Best first. Run one with apple_read or apple_change as in its example." },
-            })));
         }
         let domains = self
             .registry
@@ -602,12 +620,13 @@ impl Call<'_> {
                 }
             })).await;
             let failed = results.iter().filter(|r| r.get("error").is_some()).count();
-            return Ok(Outcome::ok(json!({
+            let mut value = json!({
                 "results": results,
                 "failed": failed,
-                "next": if failed == 0 { "All reads finished, in the order given." } else { "Some reads failed; each error says why. The others are complete." },
-            }))
-            .named("reads"));
+                "next": if failed == 0 { "All reads finished, in the order given." } else { "Some reads failed. Each result has either its data or an error." },
+            });
+            crate::mcp_answer::fit_reads(&mut value);
+            return Ok(Outcome::ok(value).named("reads"));
         }
         if !input.contains_key("operation") {
             return Err(Problem::new("invalid", "operation is required")

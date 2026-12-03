@@ -496,7 +496,7 @@ impl Registry {
             add(operation);
         }
         let words = lower.replace(['.', '_', '-', '/'], " ");
-        let (hits, _) = crate::mcp_find::find(self, principal, &words);
+        let (hits, _) = crate::mcp_find::find(self, principal, &words, None);
         for hit in hits {
             if let crate::mcp_find::Hit::Operation(operation) = hit {
                 add(operation);

@@ -15,7 +15,6 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
-SDK = "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
 SPARKLE_VERSION = "2.10.1"
 SPARKLE_SHA256 = "1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27"
 NAMESPACE = "http://www.andymatuschak.org/xml-namespaces/sparkle"
@@ -75,9 +74,14 @@ def bundle_session(app, environment=None):
     return destination
 
 
-def compile_tool(tools):
+def macos_sdk():
+    sdk = os.environ.get("APPLE_BRIDGE_SDK") or output(ROOT / "packaging/dev/sdkroot.sh")
+    return sdk or output("xcrun", "--sdk", "macosx", "--show-sdk-path")
+
+
+def compile_tool(tools, sdk=None):
     target = tools / "release-tool"
-    run("swiftc", "-sdk", SDK, "-swift-version", "6", "-warnings-as-errors", "-parse-as-library", ROOT / "packaging/release/ReleaseCore.swift", ROOT / "packaging/release/Tools.swift", "-o", target)
+    run("swiftc", "-sdk", sdk or macos_sdk(), "-swift-version", "6", "-warnings-as-errors", "-parse-as-library", ROOT / "packaging/release/ReleaseCore.swift", ROOT / "packaging/release/Tools.swift", "-o", target)
     return target
 
 
@@ -120,7 +124,6 @@ def notarize(path):
 
 
 def build(args):
-    os.environ["SDKROOT"] = SDK
     marketing, build_number = version(args.version), version(args.build)
     feed_url, download_url = https(args.feed_url), https(args.download_url)
     destination = Path(args.output).resolve()
@@ -143,7 +146,10 @@ def build(args):
         for name in ["ASC_KEY_PATH", "ASC_KEY_ID", "ASC_ISSUER_ID"]:
             require(name)
     tools = sparkle()
-    tool = compile_tool(tools)
+    sdk = macos_sdk()
+    os.environ["APPLE_BRIDGE_SDK"] = sdk
+    os.environ["SDKROOT"] = sdk
+    tool = compile_tool(tools, sdk)
     public_key = output(tool, "public-key", key_file)
     destination.mkdir(parents=True)
     app = destination / "Apple Bridge.app"
@@ -155,9 +161,10 @@ def build(args):
     run(ROOT / "packaging/dev/build-bridge.sh", app / "Contents/MacOS/bridge", "aarch64-apple-darwin")
     bundle_session(app)
     run("ditto", tools / "Sparkle.framework", app / "Contents/Frameworks/Sparkle.framework")
-    run("swiftc", "-sdk", SDK, "-swift-version", "6", "-warnings-as-errors", "-parse-as-library", "-F", tools, "-framework", "Sparkle", "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks", ROOT / "packaging/release/ReleaseCore.swift", ROOT / "packaging/release/Launcher.swift", "-o", app / "Contents/MacOS/AppleBridgeLauncher")
+    run("swiftc", "-sdk", sdk, "-swift-version", "6", "-warnings-as-errors", "-parse-as-library", "-F", tools, "-framework", "Sparkle", "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks", ROOT / "packaging/release/ReleaseCore.swift", ROOT / "packaging/release/Launcher.swift", "-o", app / "Contents/MacOS/AppleBridgeLauncher")
     info = plistlib.loads((ROOT / "packaging/dev/Info.plist").read_bytes())
     info.update(CFBundleExecutable="AppleBridgeLauncher", CFBundleName="Apple Bridge", CFBundleDisplayName="Apple Bridge", CFBundleShortVersionString=marketing, CFBundleVersion=build_number, LSUIElement=False, SUFeedURL=feed_url, SUPublicEDKey=public_key, SUVerifyUpdateBeforeExtraction=True, SUEnableAutomaticChecks=True, SUAutomaticallyUpdate=True)
+    info["NSContactsUsageDescription"] = "Apple Bridge synchronizes your contacts."
     (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
     agent = dict(Label="dev.applebridge.gateway", BundleProgram="Contents/MacOS/bridge", ProgramArguments=["bridge", "start", "--role", "gateway", "--api-addr", "127.0.0.1:7780", "--peer-addr", "127.0.0.1:7443"], RunAtLoad=True, KeepAlive=True, ThrottleInterval=2, LimitLoadToSessionType="Aqua", ProcessType="Background")
     (app / "Contents/Library/LaunchAgents/dev.applebridge.gateway.plist").write_bytes(plistlib.dumps(agent))

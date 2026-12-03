@@ -567,6 +567,58 @@ async fn default_answers_stay_small_and_right_on_a_large_synthetic_mac() -> Chec
     }
     assert!(problems.is_empty(), "{problems:#?}");
 
+    let described = agent
+        .call(
+            "apple_describe",
+            &json!({"domain": "notes", "query": "find a note"}),
+        )
+        .await?;
+    assert_eq!(described["domain"], "notes");
+    assert_eq!(described["operations"][0]["operation"], "notes.search");
+    assert!(
+        described["operations"]
+            .as_array()
+            .is_some_and(|operations| {
+                operations.iter().all(|operation| {
+                    operation["operation"]
+                        .as_str()
+                        .is_some_and(|name| name.starts_with("notes."))
+                        || operation
+                            .as_str()
+                            .is_some_and(|route| route.contains("notes.note"))
+                })
+            })
+    );
+
+    let note_arguments = json!({"collection": "notes.note", "id": answers[8]["notes"][0]["id"]});
+    let batch = agent
+        .call("apple_read", &json!({
+            "reads": [
+                {"operation": "bridge.get_record", "arguments": note_arguments},
+                {"operation": "bridge.list_records", "arguments": {"collection": "notes.note", "limit": 100}},
+                {"operation": "bridge.list_records", "arguments": {"collection": "mail.message", "limit": 100}},
+            ],
+        }))
+        .await?;
+    let whole_note = agent
+        .call(
+            "apple_read",
+            &json!({
+                "operation": "bridge.get_record",
+                "arguments": note_arguments,
+            }),
+        )
+        .await?;
+    assert_eq!(batch["failed"], 0, "{batch}");
+    assert_eq!(batch["results"][0]["result"], whole_note);
+    let note_page = &batch["results"][1]["result"];
+    assert!(note_page.get("cut").is_some());
+    assert_eq!(note_page["page"]["truncated"], true);
+    eprintln!(
+        "domain search returned {} matches; mixed batch preserved the whole note and paged the list at {} records",
+        described["total"], note_page["page"]["returned"]
+    );
+
     let events = titles(&answers[1]["events"]);
     assert!(
         events.contains(&"Synthetic Birthday".to_owned()),

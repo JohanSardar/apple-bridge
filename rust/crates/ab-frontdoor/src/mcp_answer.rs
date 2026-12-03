@@ -77,13 +77,6 @@ pub(crate) fn whole(tool: &str, input: &Map<String, Value>) -> bool {
         .get("operation")
         .and_then(Value::as_str)
         .is_some_and(whole_operation)
-        || input
-            .get("reads")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|read| read["operation"].as_str())
-            .any(whole_operation)
 }
 
 pub(crate) fn budget(tool: &str, input: &Map<String, Value>) -> usize {
@@ -331,6 +324,36 @@ fn largest<'a>(value: &'a mut Value, settled: &[String]) -> Option<Largest<'a>> 
     Some(Largest::Array(target, path))
 }
 
+pub(crate) fn fit_reads(value: &mut Value) {
+    if size_bytes(value) <= bytes_for(MAX_TOKENS) {
+        return;
+    }
+    let Some(results) = value["results"].as_array_mut() else {
+        return;
+    };
+    let mut preserved_bytes = 0;
+    let mut bounded = Vec::new();
+    for entry in results {
+        let name = entry["operation"].as_str().unwrap_or_default();
+        if entry.get("result").is_none() || whole_operation(name) {
+            preserved_bytes += size_bytes(entry);
+        } else {
+            let operation = crate::mcp_registry::internal_name(name);
+            let offset_pages = !matches!(operation.as_str(), "messages.search" | "messages.thread");
+            bounded.push((&mut entry["result"], offset_pages));
+        }
+    }
+    let available = bytes_for(MAX_TOKENS).saturating_sub(preserved_bytes + 200);
+    let budget = available * 10 / 35 / bounded.len().max(1);
+    for (result, offset_pages) in bounded {
+        fit(result, budget, offset_pages);
+    }
+}
+
+fn size_bytes(value: &Value) -> usize {
+    serde_json::to_vec(value).map_or(0, |bytes| bytes.len())
+}
+
 pub(crate) fn fit(value: &mut Value, budget: usize, offset_pages: bool) {
     let limit = bytes_for(budget);
     let mut dropped: Map<String, Value> = Map::new();
@@ -338,7 +361,7 @@ pub(crate) fn fit(value: &mut Value, budget: usize, offset_pages: bool) {
     let mut settled: Vec<String> = Vec::new();
     let mut unpaged = false;
     for _ in 0..256 {
-        let size = serde_json::to_vec(value).map_or(0, |b| b.len());
+        let size = size_bytes(value);
         let reserve = 400;
         if size + reserve <= limit {
             break;
