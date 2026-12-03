@@ -75,8 +75,14 @@ public final class NativeWire: @unchecked Sendable {
         }
     }
 
+    public static func encode(_ value: JSON) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        return try encoder.encode(value)
+    }
+
     public func send(_ value: JSON, limit: Int = maximumFrame) throws {
-        let body = try JSONEncoder().encode(value)
+        let body = try Self.encode(value)
         guard !body.isEmpty, body.count <= limit else { throw SourceFailure.invalid }
         var length = UInt32(body.count).bigEndian
         var bytes = withUnsafeBytes(of: &length) { Data($0) }
