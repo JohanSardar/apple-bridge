@@ -195,7 +195,7 @@ public actor PhotosSource: Source {
         }
         if bounds.count == 2, bounds[0] >= bounds[1] { throw SourceFailure.invalid }
         if try !boolean(args, "include_screenshots", default: false) {
-            predicates.append(NSPredicate(format: "(mediaSubtypes & %d) == 0", PHAssetMediaSubtype.photoScreenshot.rawValue))
+            predicates.append(NSPredicate(format: "NOT ((mediaSubtypes & %d) != 0)", PHAssetMediaSubtype.photoScreenshot.rawValue))
         }
         options.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
         let results = PHAsset.fetchAssets(with: options)
@@ -389,6 +389,10 @@ private struct PlaceGroup {
         row["first_taken_at"] = first.map { .string(timestamp($0)) } ?? .null
         row["last_taken_at"] = last.map { .string(timestamp($0)) } ?? .null
         row["asset_id"] = pick.map { .string($0.localIdentifier) } ?? .null
+        if let coordinate = pick?.location?.coordinate {
+            row["lat"] = .number(coordinate.latitude)
+            row["lon"] = .number(coordinate.longitude)
+        }
         return .object(row)
     }
 

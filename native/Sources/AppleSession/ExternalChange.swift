@@ -17,7 +17,7 @@ enum ExternalChange {
         let reason: String
     }
 
-    static func run(_ request: [String: Any]) -> [String: Any] {
+    static func run(_ request: [String: Any]) async -> [String: Any] {
         do {
             let source = try text(request, "source")
             let action = try text(request, "action")
@@ -25,7 +25,7 @@ enum ExternalChange {
             case "reminders": return try reminders(action, request)
             case "calendar": return try calendar(action, request)
             case "contacts": return try contacts(action, request)
-            case "notes": return try notes(action, request)
+            case "notes": return try await notes(action, request)
             case "mail": return try mail(action, request)
             default: throw Failure(reason: "source")
             }
@@ -155,13 +155,13 @@ enum ExternalChange {
         }
     }
 
-    private static func notes(_ action: String, _ request: [String: Any]) throws -> [String: Any] {
+    private static func notes(_ action: String, _ request: [String: Any]) async throws -> [String: Any] {
         switch action {
         case "create":
             let folder = try text(request, "container_title")
             let title = try owned(request, "title")
             let body = NotesScript.html(title + "\nexternal")
-            let id = try NotesScript.run("set n to make new note at (first folder whose name is \(NotesScript.quote(folder))) with properties {body:\(NotesScript.quote(body))}\nreturn id of n")
+            let id = try await NotesScript.run("set n to make new note at (first folder whose name is \(NotesScript.quote(folder))) with properties {body:\(NotesScript.quote(body))}\nreturn id of n")
             guard !id.isEmpty else { throw Failure(reason: "no_id") }
             return done(id)
         case "update", "delete", "restore", "trash", "window-delete":
@@ -170,20 +170,20 @@ enum ExternalChange {
             switch action {
             case "update":
                 let body = NotesScript.html(try owned(request, "title") + "\nexternal revised")
-                _ = try NotesScript.run(guardLine + "set body of n to \(NotesScript.quote(body))\nreturn \"ok\"")
+                _ = try await NotesScript.run(guardLine + "set body of n to \(NotesScript.quote(body))\nreturn \"ok\"")
             case "restore":
                 let folder = try text(request, "container_title")
-                _ = try NotesScript.run(guardLine + "move n to (first folder whose name is \(NotesScript.quote(folder)))\nreturn \"ok\"")
+                _ = try await NotesScript.run(guardLine + "move n to (first folder whose name is \(NotesScript.quote(folder)))\nreturn \"ok\"")
             case "trash":
                 let trash = try text(request, "trash_folder_id")
                 guard trash.hasPrefix("x-coredata://"), trash.contains("/ICFolder/p") else { throw Failure(reason: "argument_trash_folder_id") }
-                _ = try NotesScript.run(guardLine + "move n to folder id \(NotesScript.quote(trash))\nreturn \"ok\"")
+                _ = try await NotesScript.run(guardLine + "move n to folder id \(NotesScript.quote(trash))\nreturn \"ok\"")
             case "window-delete":
-                let selected = try NotesScript.run(guardLine + "activate\nshow n\ndelay 1\nset picked to selection\nif (count of picked) is not 1 then error \"selection\" number 9002\nreturn id of (item 1 of picked)")
+                let selected = try await NotesScript.run(guardLine + "activate\nshow n\ndelay 1\nset picked to selection\nif (count of picked) is not 1 then error \"selection\" number 9002\nreturn id of (item 1 of picked)")
                 guard selected == key else { throw Failure(reason: "selection") }
                 _ = try script("com.apple.systemevents", "tell process \"Notes\"\nif frontmost is not true then error \"frontmost\" number 9003\nkey code 51 using command down\nend tell\nreturn \"ok\"")
             default:
-                _ = try NotesScript.run(guardLine + "delete n\nreturn \"ok\"")
+                _ = try await NotesScript.run(guardLine + "delete n\nreturn \"ok\"")
             }
             return done(key)
         default: throw Failure(reason: "action")

@@ -34,7 +34,10 @@ enum HelperLabCommand {
             let reportURL = try report(arguments)
             guard let index = arguments.firstIndex(of: "--request"), index + 1 < arguments.count,
                   let request = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: arguments[index + 1]))) as? [String: Any] else { throw ProbeFailure.invalidArguments }
-            try PrivateReport.write(ExternalChange.run(request), to: reportURL)
+            var result: [String: Any]?
+            Task { @MainActor in result = await ExternalChange.run(request) }
+            while result == nil { RunLoop.current.run(until: Date().addingTimeInterval(0.05)) }
+            try PrivateReport.write(result!, to: reportURL)
             return true
         case "notes-probe":
             let reportURL = try report(arguments)
