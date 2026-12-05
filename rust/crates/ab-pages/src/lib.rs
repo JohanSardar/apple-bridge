@@ -5,7 +5,12 @@ pub const STYLESHEET_PATH: &str = "/assets/pages.css";
 
 use std::fmt::Write;
 
-pub const ICON: &str = r##"<svg class="icon" viewBox="0 0 1024 1024" aria-hidden="true"><rect width="1024" height="1024" rx="230" fill="#0088ff"/><path d="M235 660V425a63.5 80 0 0 1 127 0V660M362 660V512a64 80 0 0 1 128 0V660M490 425a64 80 0 0 1 128 0V660M618 660V512a64 80 0 0 1 128 0V660" fill="none" stroke="#fff" stroke-width="54" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+pub const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
+pub const LOGO_PATH: &str = "/assets/apple-bridge.png";
+
+pub fn icon() -> String {
+    format!(r#"<img class="icon" src="{LOGO_PATH}" alt="">"#)
+}
 
 pub fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -48,10 +53,12 @@ impl Page<'_> {
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
              <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
              <meta name=\"robots\" content=\"noindex\"><title>{title}</title>\
-             <link rel=\"stylesheet\" href=\"{STYLESHEET_PATH}\">{scripts}</head>\
+             <link rel=\"stylesheet\" href=\"{STYLESHEET_PATH}\">\
+             <link rel=\"icon\" href=\"{LOGO_PATH}\" type=\"image/png\" sizes=\"144x144\">{scripts}</head>\
              <body><header class=\"brand\"><div class=\"brand-row\">\
-             <span class=\"wordmark\">Apple Bridge</span><nav>{nav}</nav></div></header>\
+             <span class=\"wordmark\">{icon}Apple Bridge</span><nav>{nav}</nav></div></header>\
              <div class=\"shell{width}\"><main class=\"card\">{body}</main></div></body></html>",
+            icon = icon(),
             nav = self.nav,
             body = self.body,
         )

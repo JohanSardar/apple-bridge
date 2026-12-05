@@ -1,3 +1,5 @@
+<img src="docs/assets/logo.png" width="72" height="72" alt="">
+
 # Apple Bridge
 
 **Give Claude Code, Codex, Cursor, and any MCP agent fast, verified access to your Mac's Messages, Mail, Calendar, Reminders, Contacts, Notes, and Photos — through one local MCP server.**

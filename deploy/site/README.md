@@ -25,7 +25,8 @@ python3 deploy/site/serve.py /tmp/eilmer-site --downloads /srv/eilmer/downloads 
 
 It listens on loopback and rejects HTTP Host values other than `eilmer.si`.
 It serves `/` as `index.html`, `/applebridge` and `/applebridge/` as
-`applebridge/index.html`, `/assets/site.css` as `text/css`, and
+`applebridge/index.html`, `/assets/site.css` as `text/css`,
+`/assets/apple-bridge.png` as `image/png`, and
 `/applebridge/install` as `text/plain; charset=utf-8` with no HTML fallback.
 The version-matched agent instructions are served as plain text at `/applebridge/setup.md`; Markdown documentation is served at `/applebridge/docs/<path>.md`. The package includes the same setup instructions that `bridge skills get setup` prints. Unknown paths, non-Markdown docs and traversal outside that directory return a real 404.
 

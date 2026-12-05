@@ -15,6 +15,7 @@ routes = {
     '/applebridge': ('applebridge/index.html', 'text/html; charset=utf-8'),
     '/applebridge/': ('applebridge/index.html', 'text/html; charset=utf-8'),
     '/assets/site.css': ('assets/site.css', 'text/css; charset=utf-8'),
+    '/assets/apple-bridge.png': ('assets/apple-bridge.png', 'image/png'),
     '/applebridge/setup.md': ('applebridge/setup.md', 'text/plain; charset=utf-8'),
     '/applebridge/install': ('applebridge/install', 'text/plain; charset=utf-8'),
 }
