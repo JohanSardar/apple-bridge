@@ -1,6 +1,6 @@
 # App icon
 
-`AppIcon.png` is the owner's icon from [apple-bridge-iphone](https://github.com/JohanSardar/apple-bridge-iphone), `ios/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png`, Git blob `2e416cab2eb046d24816556cc68c2609995d405e`. It is reused unchanged, not third-party artwork.
+`AppIcon.png` is the approved Logo #4, “Minimal Signal Bridge.” A white double-arch ribbon spans an indigo-to-blue squircle. The 1024 × 1024 RGBA master has transparent padding for the macOS icon grid. The website, README and connector pages use resized copies of the full-bleed master.
 
 `AppIcon.icns` was generated on macOS by resizing that 1024 × 1024 PNG with `sips` into an `AppIcon.iconset` with 16, 32, 128, 256 and 512 pixel entries and their `@2x` counterparts, then running:
 

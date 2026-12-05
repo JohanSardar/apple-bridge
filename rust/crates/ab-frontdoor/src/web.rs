@@ -488,6 +488,9 @@ fn route(
         ("GET", ab_pages::STYLESHEET_PATH) => {
             ([(header::CONTENT_TYPE, "text/css")], ab_pages::STYLESHEET).into_response()
         }
+        ("GET", ab_pages::LOGO_PATH) => {
+            ([(header::CONTENT_TYPE, "image/png")], ab_pages::LOGO_PNG).into_response()
+        }
         (
             "GET",
             "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp",

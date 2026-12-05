@@ -1,4 +1,4 @@
-use ab_pages::{ICON, Page, escape};
+use ab_pages::{Page, escape, icon};
 use ab_trust::{Grant, oauth::Client};
 use axum::{
     http::{StatusCode, header},
@@ -202,7 +202,8 @@ fn request_header(client: &Client, redirect_host: &str, scopes: &[Grant]) -> Str
         .strip_prefix("Returns to ")
         .unwrap_or("An app on this computer");
     format!(
-        "<header class=\"request\">{ICON}<h1>Allow {} to use your Mac?</h1></header><dl class=\"facts\">{}<dt>Returns to</dt><dd>{}</dd></dl>",
+        "<header class=\"request\">{}<h1>Allow {} to use your Mac?</h1></header><dl class=\"facts\">{}<dt>Returns to</dt><dd>{}</dd></dl>",
+        icon(),
         escape(&client.client_name),
         access_rows(scopes),
         escape(returns)
