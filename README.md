@@ -45,7 +45,11 @@ Apple Bridge asks for sensitive macOS permissions, so its security boundary is d
 brew install JohanSardar/tap/apple-bridge
 ```
 
-Or download the signed, notarized `.tgz` directly from [GitHub Releases](https://github.com/JohanSardar/apple-bridge/releases).
+**Or curl installer (SHA-256 verified, installs to `~/.applebridge`, no `sudo`):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/JohanSardar/apple-bridge/main/docs/install | sh
+```
 
 ### 2. Start, grant permissions, and link your agent
 

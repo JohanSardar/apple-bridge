@@ -1,13 +1,13 @@
 #!/bin/sh
 # Installs Apple Bridge for this user. Run again to update.
-# Agent setup: https://eilmer.si/applebridge/setup.md
+# Agent setup: run `bridge skills get setup` after install (or see https://github.com/JohanSardar/apple-bridge/blob/main/rust/crates/ab-runtime/skills/setup.md)
 # Given this link and asked to connect? Read that guide and perform setup yourself.
 # Grok Bot needs its cloud computer on private Tailscale; bridge link grok-bot --json waits for Mac Allow.
 set -eu
 
 VERSION=0.1.16
 SHA256=295182562b618a14db7382896d0bd3cddb7c75d88ddb8fb21edd32b53252b179
-URL=https://eilmer.si/applebridge/download/v$VERSION/applebridge-$VERSION.tgz
+URL=https://github.com/JohanSardar/apple-bridge/releases/download/v$VERSION/applebridge-$VERSION.tgz
 
 fail() {
     echo "Apple Bridge: $*" >&2
@@ -99,7 +99,7 @@ Next:
   bridge link grok-bot --json # Grok Bot: private Tailscale + Mac Allow + connector key
   bridge permissions guide    # allow the Mac permissions you want
   bridge stats --wait         # counts per source, as each one finishes
-Agent instructions: https://eilmer.si/applebridge/setup.md
+Agent instructions: bridge skills get setup (https://github.com/JohanSardar/apple-bridge)
 Grok Bot connectors must run on its Tailscale-connected cloud computer.
 NEXT
 }
