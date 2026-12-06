@@ -45,11 +45,7 @@ Apple Bridge asks for sensitive macOS permissions, so its security boundary is d
 brew install JohanSardar/tap/apple-bridge
 ```
 
-**Or curl installer (SHA-256 verified, installs to `~/.applebridge`, no `sudo`):**
-
-```sh
-curl -fsSL https://eilmer.si/applebridge/install | sh
-```
+Or download the signed, notarized `.tgz` directly from [GitHub Releases](https://github.com/JohanSardar/apple-bridge/releases).
 
 ### 2. Start, grant permissions, and link your agent
 
@@ -72,7 +68,7 @@ Once approved, try asking your agent:
 
 ### Let your agent set it up
 
-Give any agent with terminal access `https://eilmer.si/applebridge/install` and say *"connect to Apple Bridge."* The installer points directly to the version-matched [agent setup guide](https://eilmer.si/applebridge/setup.md) (`bridge skills get setup`). You still click **Allow** and grant macOS permissions yourself.
+Install with Homebrew (`brew install JohanSardar/tap/apple-bridge`), then run `bridge skills get setup` or point your agent at [docs/local-setup.md](docs/local-setup.md). You still click **Allow** and grant macOS permissions yourself.
 
 ---
 
