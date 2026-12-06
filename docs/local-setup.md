@@ -12,11 +12,15 @@ Apple Bridge runs locally on your Mac so AI agents like Claude Code, Codex, and 
 brew install JohanSardar/tap/apple-bridge
 ```
 
-### Direct download
+### Curl installer
 
-Download the signed, notarized `.tgz` from [GitHub Releases](https://github.com/JohanSardar/apple-bridge/releases).
+```sh
+curl -fsSL https://raw.githubusercontent.com/JohanSardar/apple-bridge/main/docs/install | sh
+```
 
-To update later, run `brew upgrade apple-bridge`, then run `bridge up`. Your macOS permissions carry over.
+The [installer script](install) requires no Node.js or `sudo`. It downloads the signed release from GitHub Releases, verifies the SHA-256 checksum, installs Apple Bridge into `~/.applebridge`, links `bridge` into `~/.local/bin`, and adds `~/.local/bin` to your shell `PATH`.
+
+To update later, run `brew upgrade apple-bridge` or rerun the curl installer, then run `bridge up`. Your macOS permissions carry over.
 
 ---
 
